@@ -28,6 +28,7 @@ subprojects {
     plugins.withId("com.android.library") {
         extensions.configure<com.android.build.api.dsl.LibraryExtension> {
             compileSdk = 37
+            ndkVersion = "28.2.13676358"
             defaultConfig {
                 minSdk = 21
             }

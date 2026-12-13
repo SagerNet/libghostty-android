@@ -19,12 +19,14 @@ public class GhosttyTerminalState : GhosttyUiHandler {
     public var view: GhosttyTerminalView? by mutableStateOf(null)
         internal set
 
+    internal var onOpenUrl: ((String) -> Unit)? = null
+
+    internal var onPasteRequested: ((GhosttyTerminalView) -> Boolean)? = null
+
     internal sealed interface DialogRequest {
         class UnsafePaste(val paste: () -> Unit) : DialogRequest
 
         class ClipboardRead(val respond: (approved: Boolean) -> Unit) : DialogRequest
-
-        class LinkMenu(val url: String, val openLink: () -> Unit, val copyUrl: () -> Unit) : DialogRequest
     }
 
     internal var dialogRequest: DialogRequest? by mutableStateOf(null)
@@ -37,9 +39,12 @@ public class GhosttyTerminalState : GhosttyUiHandler {
         dialogRequest = DialogRequest.ClipboardRead(respond)
     }
 
-    override fun showLinkMenu(context: Context, url: String, openLink: () -> Unit, copyUrl: () -> Unit) {
-        dialogRequest = DialogRequest.LinkMenu(url, openLink, copyUrl)
+    override fun openUrl(context: Context, url: String) {
+        val onOpenUrl = onOpenUrl
+        if (onOpenUrl != null) onOpenUrl(url) else super.openUrl(context, url)
     }
+
+    override fun onPasteRequested(view: GhosttyTerminalView): Boolean = onPasteRequested?.invoke(view) ?: false
 }
 
 @Composable

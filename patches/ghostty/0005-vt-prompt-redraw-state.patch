@@ -1,0 +1,487 @@
+diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
+index fd7ace0b9..9b488b1b6 100644
+--- a/include/ghostty/vt/terminal.h
++++ b/include/ghostty/vt/terminal.h
+@@ -446,6 +446,92 @@ typedef struct {
+   uint64_t len;
+ } GhosttyTerminalScrollbar;
+ 
++/**
++ * What the terminal is waiting for after a resize erased the prompt.
++ *
++ * See GhosttyTerminalPromptRedraw.
++ *
++ * @ingroup terminal
++ */
++typedef enum GHOSTTY_ENUM_TYPED {
++  /** Nothing to wait for. */
++  GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_NONE = 0,
++
++  /** Waiting for the shell to draw the prompt again (OSC 133 B). */
++  GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_PROMPT = 1,
++
++  /**
++   * The prompt is drawn again. Waiting for the input after it, which
++   * the shell may draw in a later write.
++   */
++  GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_INPUT = 2,
++
++  /**
++   * Only input cells were erased (a `redraw=last` continuation line).
++   * The shell redraws them without sending OSC 133 B again.
++   */
++  GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_INPUT_ONLY = 3,
++  GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
++} GhosttyTerminalPromptRedrawState;
++
++/**
++ * Prompt redraw state of the active screen.
++ *
++ * When the shell can redraw its prompt (OSC 133;A with `redraw=1` or
++ * `redraw=last`), a resize erases the prompt the cursor is on so the shell
++ * can draw it again for the new size. Until it does, the screen shows no
++ * prompt. A renderer can avoid showing that by keeping its last frame
++ * while the state is not GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_NONE, the
++ * same way it keeps it during a render hold. Only an erase that removed
++ * something visible starts a wait.
++ *
++ * The terminal has no clock, so it never stops waiting on its own. The
++ * renderer bounds the wait, and calls ghostty_terminal_prompt_redraw_end()
++ * when it stops waiting for any reason. A typical policy:
++ *
++ *   - Keep the last frame for at most a fixed time (e.g. 500 ms) from the
++ *     first frame kept. Resizes that keep arriving restart the terminal's
++ *     wait but should not extend this deadline.
++ *   - In the INPUT state, stop waiting once `current_input_cells` is at
++ *     least `expected_input_cells`, or after a short grace (e.g. 50 ms)
++ *     since the INPUT state was first seen, since a shell may draw less
++ *     input than before.
++ *   - In the INPUT_ONLY state, stop waiting once `current_input_cells` is
++ *     at least `expected_input_cells`.
++ *   - Restart the grace whenever `generation` changes: a resize and the
++ *     shell's OSC 133 B can both happen between two frames, so a new
++ *     erase can be visible only as a new generation.
++ *
++ * OSC 133 C (a command started) and a full reset end the wait.
++ *
++ * Read with ghostty_terminal_get() and GHOSTTY_TERMINAL_DATA_PROMPT_REDRAW.
++ *
++ * @ingroup terminal
++ */
++typedef struct {
++  /** What the terminal is waiting for. */
++  GhosttyTerminalPromptRedrawState state;
++
++  /**
++   * Advances at each resize that erases a visible prompt. It is kept when
++   * the wait ends and across a full reset, so each erase has a new value.
++   */
++  uint64_t generation;
++
++  /**
++   * Non-empty input cells the prompt held before it was erased. When
++   * several resizes erase the prompt during one wait, this is the most
++   * any of them saw.
++   */
++  uint64_t expected_input_cells;
++
++  /**
++   * Non-empty input cells on the prompt the cursor is on now. Counted only
++   * in the INPUT and INPUT_ONLY states, and zero otherwise.
++   */
++  uint64_t current_input_cells;
++} GhosttyTerminalPromptRedraw;
++
+ /**
+  * Memory held by a terminal.
+  *
+@@ -3125,6 +3211,13 @@ typedef enum GHOSTTY_ENUM_TYPED {
+    * Output type: bool *
+    */
+   GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2 = 44,
++
++  /**
++   * Prompt redraw state of the active screen.
++   *
++   * Output type: GhosttyTerminalPromptRedraw *
++   */
++  GHOSTTY_TERMINAL_DATA_PROMPT_REDRAW = 45,
+   GHOSTTY_TERMINAL_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
+ } GhosttyTerminalData;
+ 
+@@ -3181,6 +3274,25 @@ GHOSTTY_API void ghostty_terminal_free(GhosttyTerminal terminal);
+  */
+ GHOSTTY_API void ghostty_terminal_reset(GhosttyTerminal terminal);
+ 
++/**
++ * Stop waiting for a prompt redraw.
++ *
++ * Clears the prompt redraw state of every screen, so
++ * GHOSTTY_TERMINAL_DATA_PROMPT_REDRAW reports
++ * GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_NONE until the next resize erases a
++ * prompt. The generation is kept. Call this when the renderer stops
++ * waiting, whether it gave up or saw the redraw complete. Otherwise the
++ * wait stays on, and the expected input of the next one is compared
++ * against the most input any earlier erase saw.
++ *
++ * See GhosttyTerminalPromptRedraw.
++ *
++ * @param terminal The terminal handle (may be NULL, in which case this is a no-op)
++ *
++ * @ingroup terminal
++ */
++GHOSTTY_API void ghostty_terminal_prompt_redraw_end(GhosttyTerminal terminal);
++
+ /**
+  * Resize the terminal to the given dimensions.
+  *
+diff --git a/src/lib_vt.zig b/src/lib_vt.zig
+index 2e60d5143..f6a7e4357 100644
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -314,6 +314,7 @@ comptime {
+         @export(&c.terminal_new, .{ .name = "ghostty_terminal_new" });
+         @export(&c.terminal_free, .{ .name = "ghostty_terminal_free" });
+         @export(&c.terminal_reset, .{ .name = "ghostty_terminal_reset" });
++        @export(&c.terminal_prompt_redraw_end, .{ .name = "ghostty_terminal_prompt_redraw_end" });
+         @export(&c.terminal_resize, .{ .name = "ghostty_terminal_resize" });
+         @export(&c.terminal_set, .{ .name = "ghostty_terminal_set" });
+         @export(&c.terminal_vt_write, .{ .name = "ghostty_terminal_vt_write" });
+diff --git a/src/terminal/Screen.zig b/src/terminal/Screen.zig
+index acf927337..0f0c660e7 100644
+--- a/src/terminal/Screen.zig
++++ b/src/terminal/Screen.zig
+@@ -83,6 +83,19 @@ else
+ /// Semantic prompt (OSC133) state.
+ semantic_prompt: SemanticPrompt = .disabled,
+ 
++/// Set from the moment a resize erased a visible prompt until the shell
++/// has drawn it again (OSC 133 B, then the input after it), a command
++/// starts (OSC 133 C), or whoever presents the screen stops waiting
++/// (Terminal.promptRedrawEnd). A renderer can keep presenting its last
++/// frame meanwhile, so the erased prompt is never on screen. The terminal
++/// has no clock: bounding the wait is the renderer's job.
++prompt_redraw: PromptRedraw = .{},
++
++/// Advances at each visible erase, even if the renderer misses the prompt
++/// phase. Kept when the wait ends and across reset so a later redraw has a
++/// new identity.
++prompt_redraw_generation: u64 = 0,
++
+ /// Dirty flags for the renderer.
+ dirty: Dirty = .{},
+ 
+@@ -439,6 +452,9 @@ pub fn memoryUsage(self: *const Screen) MemoryUsage {
+ /// - Disables protection mode
+ ///
+ pub fn reset(self: *Screen) void {
++    // Whatever prompt a resize erased went with the rest of the screen.
++    self.prompt_redraw = .{};
++
+     // Reset our pages
+     self.pages.reset();
+ 
+@@ -2163,15 +2179,17 @@ pub inline fn resize(
+     // pin follows the row through the resize. A column reflow also uses
+     // it to keep the prompt's row count (see PageList.Resize.blank).
+     // Tracking can fail, so do it before changing any state.
++    const reflows = opts.reflow and opts.cols != self.pages.cols;
+     const prompt_pin: ?*Pin = prompt: {
+-        const start = self.promptRedrawStart(
+-            opts.prompt_redraw,
+-            opts.reflow and opts.cols != self.pages.cols,
+-        ) orelse break :prompt null;
++        const start = self.promptRedrawStart(opts.prompt_redraw, reflows) orelse break :prompt null;
+         try tw.check(.prompt_pin);
+         break :prompt try self.pages.trackPin(start);
+     };
+     defer if (prompt_pin) |p| self.pages.untrackPin(p);
++    const prompt_seen = if (prompt_pin) |p|
++        self.promptRedrawSeen(p.*, opts.prompt_redraw, reflows)
++    else
++        null;
+ 
+     // A cursor style and hyperlink are partly stored in the page containing
+     // the cursor. Their IDs only have meaning within that page, and the page
+@@ -2283,6 +2301,7 @@ pub inline fn resize(
+     // default style. A column reflow already wrote these rows blank, so
+     // this matters most when only the row count changed.
+     if (prompt_pin) |p| self.clearPromptForRedraw(p.*, opts.prompt_redraw);
++    if (prompt_seen) |seen| self.notePromptErased(seen);
+ 
+     // Restore the cursor style.
+     self.cursor.style = cursor_style;
+@@ -2456,6 +2475,120 @@ fn clearPromptForRedraw(
+     }
+ }
+ 
++/// What a prompt about to be erased for a shell redraw holds (see
++/// `prompt_redraw`).
++const PromptRedrawSeen = struct {
++    /// A row the erase clears has something on it.
++    visible: bool,
++
++    /// Non-empty input cells on the whole prompt, counted as
++    /// promptInputCells counts them: the whole prompt, not just the rows
++    /// cleared, so a `.last` erase that keeps the rows above is measured
++    /// against what they still hold.
++    input_cells: usize,
++
++    /// A `.last` erase of a row that held input only: the shell redraws
++    /// that continuation without sending OSC 133 B again.
++    input_only: bool,
++};
++
++fn promptRedrawSeen(
++    self: *const Screen,
++    start: Pin,
++    redraw: osc.semantic_prompt.Redraw,
++    reflows: bool,
++) PromptRedrawSeen {
++    var seen: PromptRedrawSeen = .{
++        .visible = false,
++        .input_cells = self.promptInputCells(),
++        .input_only = redraw == .last,
++    };
++    var it = start.rowIterator(.right_down, null);
++    while (it.next()) |pin| {
++        const page = pin.node.page();
++        const row = pin.rowAndCell().row;
++        if (redraw == .last and row.semantic_prompt == .none and
++            (pin.node != start.node or pin.y != start.y)) break;
++        for (page.getCells(row)) |cell| {
++            if (cell.isEmpty()) continue;
++            seen.visible = true;
++            if (cell.semantic_content != .input) seen.input_only = false;
++        }
++
++        if (redraw == .last and !(reflows and row.wrap)) break;
++    }
++    return seen;
++}
++
++/// A resize erased the prompt `seen` measured. An empty prompt changes
++/// nothing the user can see, so there is nothing to hold a frame for. A
++/// visible one has to be drawn again from the start, remembering the most
++/// input seen on the prompt. An input-only continuation does not need a new
++/// prompt marker.
++fn notePromptErased(self: *Screen, seen: PromptRedrawSeen) void {
++    if (!seen.visible) return;
++    self.prompt_redraw_generation +%= 1;
++    self.prompt_redraw.state = if (seen.input_only) .input_only else .prompt;
++    self.prompt_redraw.input_cells = @max(
++        self.prompt_redraw.input_cells,
++        seen.input_cells,
++    );
++}
++
++/// See the `prompt_redraw` field.
++pub const PromptRedraw = struct {
++    state: State = .none,
++
++    /// Non-empty input cells the prompt held before the erase, counted by
++    /// promptInputCells. OSC 133 B proves only that the prompt is drawn;
++    /// the input area after it counts as drawn once promptInputCells is
++    /// back to at least this.
++    input_cells: usize = 0,
++
++    /// The declaration order is part of the libghostty-vt C ABI
++    /// (GhosttyTerminalPromptRedrawState).
++    pub const State = lib.Enum(lib.target, &.{
++        // Nothing to wait for.
++        "none",
++        // Waiting for the shell to draw the prompt (OSC 133 B).
++        "prompt",
++        // The prompt is drawn; waiting for the input after it.
++        "input",
++        // Only input cells were erased; a continuation redraw need not
++        // send B.
++        "input_only",
++    });
++};
++
++/// The shell drew the prompt a resize erased (OSC 133 B). What may still be
++/// missing is the input after it, if the erase removed any.
++pub fn promptRedrawn(self: *Screen) void {
++    if (self.prompt_redraw.state != .prompt) return;
++    self.prompt_redraw.state = if (self.prompt_redraw.input_cells == 0)
++        .none
++    else
++        .input;
++}
++
++/// Non-empty input cells on the prompt the cursor is on, from its first row
++/// down: what a shell redraw after clearPromptForRedraw has put back so far.
++pub fn promptInputCells(self: *const Screen) usize {
++    var prompt_it = self.cursor.page_pin.promptIterator(.left_up, null);
++    const start = prompt_it.next() orelse return 0;
++
++    var count: usize = 0;
++    var it = start.rowIterator(.right_down, null);
++    while (it.next()) |pin| {
++        const page = pin.node.page();
++        const row = pin.rowAndCell().row;
++        for (page.getCells(row)) |cell| {
++            if (cell.isEmpty()) continue;
++            if (cell.semantic_content == .input) count += 1;
++        }
++    }
++    return count;
++}
++
+ /// Set a style attribute for the current cursor.
+ ///
+ /// If the style can't be set due to any internal errors (memory-related),
+diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
+index 26749920f..e2d6a0037 100644
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -2874,6 +2874,9 @@ pub fn semanticPrompt(
+             self.screens.active.cursorSetSemanticContent(.{
+                 .input = .clear_explicit,
+             });
++
++            // The prompt a resize erased is back on the grid.
++            self.screens.active.promptRedrawn();
+         },
+ 
+         .end_prompt_start_input_terminate_eol => {
+@@ -2881,12 +2884,16 @@ pub fn semanticPrompt(
+             self.screens.active.cursorSetSemanticContent(.{
+                 .input = .clear_eol,
+             });
++            self.screens.active.promptRedrawn();
+         },
+ 
+         .end_input_start_output => {
+             // "End of input, and start of output."
+             self.screens.active.cursorSetSemanticContent(.output);
+ 
++            // A command is running; no prompt redraw is coming any more.
++            self.screens.active.prompt_redraw = .{};
++
+             // If our current row is marked as a prompt and we're
+             // at column zero then we assume we're un-prompting. This
+             // is a heuristic to deal with fish, mostly. The issue that
+@@ -2913,6 +2920,16 @@ pub fn semanticPrompt(
+     }
+ }
+ 
++/// Stop waiting for the prompt redraw a resize started (see
++/// Screen.prompt_redraw), whether or not the shell finished it. Whoever
++/// presents the screen calls this when it gives up waiting or has seen
++/// the redraw complete. Every screen is cleared so a screen switch cannot
++/// bring a stale wait back. The generations are kept.
++pub fn promptRedrawEnd(self: *Terminal) void {
++    var it = self.screens.all.iterator();
++    while (it.next()) |entry| entry.value.*.prompt_redraw = .{};
++}
++
+ // OSC 133;L
+ fn semanticPromptFreshLine(self: *Terminal) !void {
+     const left_margin = if (self.screens.active.cursor.x < self.scrolling_region.left)
+diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
+index 151439de9..9ae1f10eb 100644
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -197,6 +197,7 @@ pub const sys_set = sys.set;
+ pub const terminal_new = terminal.new;
+ pub const terminal_free = terminal.free;
+ pub const terminal_reset = terminal.reset;
++pub const terminal_prompt_redraw_end = terminal.prompt_redraw_end;
+ pub const terminal_resize = terminal.resize;
+ pub const terminal_set = terminal.set;
+ pub const terminal_vt_write = terminal.vt_write;
+diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
+index abb7f44a5..bcc190b59 100644
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -1872,6 +1872,11 @@ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
+     if (sync) Effects.renderHoldTrampoline(&wrapper.stream.handler, false);
+ }
+ 
++pub fn prompt_redraw_end(terminal_: Terminal) callconv(lib.calling_conv) void {
++    const t: *ZigTerminal = (terminal_ orelse return).terminal;
++    t.promptRedrawEnd();
++}
++
+ /// C: GhosttyKittyGraphics
+ pub const KittyGraphics = kitty_gfx_c.KittyGraphics;
+ 
+@@ -1881,6 +1886,32 @@ pub const TerminalScreen = ScreenSet.Key;
+ /// C: GhosttyTerminalScrollbar
+ pub const TerminalScrollbar = PageList.Scrollbar.C;
+ 
++/// C: GhosttyTerminalPromptRedrawState
++pub const PromptRedrawState = Screen.PromptRedraw.State;
++
++/// C: GhosttyTerminalPromptRedraw
++pub const PromptRedraw = extern struct {
++    state: PromptRedrawState,
++    generation: u64,
++    expected_input_cells: u64,
++    current_input_cells: u64,
++
++    fn init(screen: *const Screen) PromptRedraw {
++        const redraw = screen.prompt_redraw;
++        return .{
++            .state = redraw.state,
++            .generation = screen.prompt_redraw_generation,
++            .expected_input_cells = redraw.input_cells,
++            // Counting walks the prompt's rows, so only while it is
++            // compared against the expected count.
++            .current_input_cells = switch (redraw.state) {
++                .input, .input_only => screen.promptInputCells(),
++                .none, .prompt => 0,
++            },
++        };
++    }
++};
++
+ /// C: GhosttyTerminalMemoryUsage
+ ///
+ /// This is a sized struct, so new fields may only be added to the end.
+@@ -1982,6 +2013,7 @@ pub const TerminalData = enum(c_int) {
+     memory_usage = 42,
+     mouse_shift_capture = 43,
+     modify_other_keys_state_2 = 44,
++    prompt_redraw = 45,
+ 
+     _,
+ 
+@@ -2031,6 +2063,7 @@ pub const TerminalData = enum(c_int) {
+             .selection => selection_c.CSelection,
+             .mode => ModeConfig,
+             .memory_usage => TerminalMemoryUsage,
++            .prompt_redraw => PromptRedraw,
+             _ => void,
+         };
+     }
+@@ -2172,6 +2205,7 @@ fn getTyped(
+         },
+         .cursor_at_prompt => out.* = t.cursorIsAtPrompt(),
+         .modify_other_keys_state_2 => out.* = t.flags.modify_other_keys_2,
++        .prompt_redraw => out.* = .init(t.screens.active),
+         .memory_usage => {
+             if (!lib.sizedCheck(.output, out)) return .invalid_value;
+             lib.sizedWrite(out, .init(t));
+diff --git a/src/terminal/c/types.zig b/src/terminal/c/types.zig
+index 17970a17a..1567fe96a 100644
+--- a/src/terminal/c/types.zig
++++ b/src/terminal/c/types.zig
+@@ -434,6 +434,7 @@ pub const type_decls = [_]TypeDecl{
+     .initStruct("GhosttyTerminalModeConfig", terminal.ModeConfig),
+     .initStruct("GhosttyTerminalProgramStatus", terminal.ProgramStatus),
+     .initStruct("GhosttyTerminalProgressReport", terminal.ProgressReport),
++    .initStruct("GhosttyTerminalPromptRedraw", terminal.PromptRedraw),
+     .initTaggedStruct("GhosttyTerminalResizeWindow", terminal.ResizeWindow.C, "tag", "value", .generated),
+     .initStruct("GhosttyTerminalResizeWindowGrid", terminal.ResizeWindowGrid),
+     .initUnion(
+@@ -548,6 +549,7 @@ pub const type_decls = [_]TypeDecl{
+     .initEnum("GhosttyTerminalData", terminal.TerminalData, "GHOSTTY_TERMINAL_DATA_"),
+     .initEnum("GhosttyTerminalOption", terminal.Option, "GHOSTTY_TERMINAL_OPT_"),
+     .initEnum("GhosttyTerminalProgressState", terminal.ProgressState, "GHOSTTY_TERMINAL_PROGRESS_STATE_"),
++    .initEnum("GhosttyTerminalPromptRedrawState", terminal.PromptRedrawState, "GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_"),
+     .initEnum("GhosttyTerminalScreen", terminal.TerminalScreen, "GHOSTTY_TERMINAL_SCREEN_"),
+     .initEnum("GhosttyTerminalResizeWindowTag", terminal.ResizeWindow.Tag, "GHOSTTY_TERMINAL_RESIZE_WINDOW_"),
+     .initEnum("GhosttyTerminalScrollViewportTag", terminal.ZigTerminal.ScrollViewport.Tag, "GHOSTTY_TERMINAL_SCROLL_VIEWPORT_"),

@@ -1,0 +1,55 @@
+diff --git a/build.zig b/build.zig
+index 30aacdfe4..ddc901f35 100644
+--- a/build.zig
++++ b/build.zig
+@@ -181,6 +181,11 @@ pub fn build(b: *std.Build) !void {
+     const install_lib_vt = config.emit_lib_vt or config.is_dep;
+     const native_freestanding = config.target.result.os.tag == .freestanding and
+         !config.target.result.cpu.arch.isWasm();
++    // Android consumers link the static archive with the NDK toolchain.
++    // With SIMD, the shared library would also make Zig build its own
++    // libc++ for the target API level just to link it, so skip it.
++    const static_only = native_freestanding or
++        config.target.result.abi.isAndroid();
+     const libghostty_vt_shared: ?buildpkg.GhosttyLibVt = shared: {
+         if (config.target.result.cpu.arch.isWasm()) {
+             break :shared try buildpkg.GhosttyLibVt.initWasm(
+@@ -188,7 +193,7 @@ pub fn build(b: *std.Build) !void {
+                 &mod,
+             );
+         }
+-        if (native_freestanding) break :shared null;
++        if (static_only) break :shared null;
+ 
+         // The MSVC DLL needs extra CRT link inputs on its root module,
+         // which would otherwise leak into the static library (and its
+@@ -246,7 +251,8 @@ pub fn build(b: *std.Build) !void {
+             static_lib_name,
+         ).step);
+ 
+-        if (native_freestanding) {
++        // The shared library installs the headers when it is built.
++        if (static_only) {
+             b.getInstallStep().dependOn(&b.addInstallDirectory(.{
+                 .source_dir = b.path("include/ghostty"),
+                 .install_dir = .header,
+diff --git a/pkg/highway/src/detect/linux.zig b/pkg/highway/src/detect/linux.zig
+index 951cf3e6b..ca9de1917 100644
+--- a/pkg/highway/src/detect/linux.zig
++++ b/pkg/highway/src/detect/linux.zig
+@@ -1,7 +1,12 @@
+-/// Reads from the ELF auxiliary vector (set by the kernel at process
+-/// start). Does not call into libc.
++const builtin = @import("builtin");
++const std = @import("std");
++
++/// Reads from the ELF auxiliary vector. Zig's own reader only sees the
++/// vector its startup code saved, which never runs in a library loaded by
++/// a C program (Android's libghostty-vt), so use libc's when it is linked.
+ pub inline fn getauxval(key: usize) usize {
+-    return @import("std").os.linux.getauxval(key);
++    if (comptime builtin.link_libc) return @intCast(std.c.getauxval(@intCast(key)));
++    return std.os.linux.getauxval(key);
+ }
+ 
+ /// Direct syscall wrapper for prctl(2).

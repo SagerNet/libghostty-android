@@ -6,10 +6,7 @@ plugins {
 android {
     namespace = "io.github.sagernet.libghostty"
 
-    ndkVersion = "28.2.13676358"
-
     defaultConfig {
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         consumerProguardFiles("consumer-rules.pro")
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
@@ -30,12 +27,10 @@ android {
 
 dependencies {
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
-
-    androidTestImplementation("androidx.test:runner:1.7.0")
-    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    api("androidx.annotation:annotation:1.9.1")
 }
 
-apply<GhosttyNativePlugin>()
+ghosttyNative(androidComponents.sdkComponents.ndkDirectory)
 
 mavenPublishing {
     publishToMavenCentral()

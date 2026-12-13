@@ -1,6 +1,7 @@
 package io.github.sagernet.libghostty.compose
 
 import android.graphics.Typeface
+import android.view.KeyEvent
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -22,8 +23,13 @@ public fun GhosttyTerminal(
     typeface: Typeface = Typeface.MONOSPACE,
     fontSizeSp: Float = GhosttyTerminalView.DEFAULT_FONT_SIZE_SP,
     focusOnAttach: Boolean = true,
+    isVisible: Boolean = true,
+    readOnly: Boolean = false,
     onFontSizeChanged: (Float) -> Unit = {},
     onFinishedSessionKey: () -> Unit = {},
+    onHardwareKeyShortcut: ((KeyEvent) -> Boolean)? = null,
+    onOpenUrl: ((String) -> Unit)? = null,
+    onPasteRequested: ((GhosttyTerminalView) -> Boolean)? = null,
     configure: (GhosttyTerminalView) -> Unit = {},
 ) {
     val currentOnFontSizeChanged = rememberUpdatedState(onFontSizeChanged)
@@ -32,6 +38,7 @@ public fun GhosttyTerminal(
     // only when the parameter itself changes, so recomposition does not undo
     // the gesture.
     val appliedFontSize = remember { FloatHolder() }
+    val appliedVisible = remember { BooleanHolder() }
 
     AndroidView(
         factory = { context ->
@@ -45,16 +52,24 @@ public fun GhosttyTerminal(
                         currentOnFinishedSessionKey.value()
                     }
                 }
-                if (focusOnAttach) view.post { view.showIme() }
             }
         },
         modifier = modifier,
         update = { view ->
             state.view = view
+            state.onOpenUrl = onOpenUrl
+            state.onPasteRequested = onPasteRequested
             view.extraKeysState = state.extraKeys
             view.uiHandler = state
             view.session = session
             view.typeface = typeface
+            view.isTerminalVisible = isVisible
+            view.readOnly = readOnly
+            view.onHardwareKeyShortcut = onHardwareKeyShortcut
+            if (appliedVisible.value != isVisible) {
+                appliedVisible.value = isVisible
+                if (isVisible && focusOnAttach) view.post { view.showIme() }
+            }
             if (appliedFontSize.value != fontSizeSp) {
                 appliedFontSize.value = fontSizeSp
                 view.fontSizeSp = fontSizeSp
@@ -77,4 +92,8 @@ public fun GhosttyTerminal(
 
 private class FloatHolder {
     var value = Float.NaN
+}
+
+private class BooleanHolder {
+    var value = false
 }

@@ -1,6 +1,8 @@
 package io.github.sagernet.libghostty.compose
 
+import android.content.res.Configuration
 import android.view.KeyEvent
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -33,22 +35,28 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.sagernet.libghostty.GhosttyExtraKeysState.StickyState
 import io.github.sagernet.libghostty.GhosttyTerminalView
+import io.github.sagernet.libghostty.R
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 public sealed interface GhosttyExtraKey {
@@ -59,6 +67,8 @@ public sealed interface GhosttyExtraKey {
     public data object Ctrl : GhosttyExtraKey
 
     public data object Alt : GhosttyExtraKey
+
+    public data object Super : GhosttyExtraKey
 
     public data object ArrowLeft : GhosttyExtraKey
 
@@ -122,6 +132,7 @@ public object GhosttyExtraKeysDefaults {
     )
 }
 
+/** Hidden while a hardware keyboard is connected. */
 @Composable
 public fun GhosttyExtraKeysBar(
     state: GhosttyTerminalState,
@@ -129,9 +140,17 @@ public fun GhosttyExtraKeysBar(
     keys: List<GhosttyExtraKey> = GhosttyExtraKeysDefaults.keys,
     colors: GhosttyExtraKeysColors = GhosttyExtraKeysDefaults.colors(),
 ) {
+    val configuration = LocalConfiguration.current
+    if (configuration.keyboard == Configuration.KEYBOARD_QWERTY &&
+        configuration.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+    ) {
+        return
+    }
     val view = state.view
-    val ctrlState by state.extraKeys.ctrl.collectAsState()
-    val altState by state.extraKeys.alt.collectAsState()
+    val extraKeys = state.extraKeys
+    val ctrlState by extraKeys.ctrl.collectAsState()
+    val altState by extraKeys.alt.collectAsState()
+    val superState by extraKeys.superKey.collectAsState()
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -147,56 +166,56 @@ public fun GhosttyExtraKeysBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             for (key in keys) when (key) {
-                GhosttyExtraKey.Esc -> KeyButton(view, colors, label = "ESC") {
+                GhosttyExtraKey.Esc -> TextKey(view, colors, "ESC") {
                     view?.sendKey(KeyEvent.KEYCODE_ESCAPE)
                 }
 
-                GhosttyExtraKey.Tab -> KeyButton(view, colors, label = "TAB") {
+                GhosttyExtraKey.Tab -> TextKey(view, colors, "TAB") {
                     view?.sendKey(KeyEvent.KEYCODE_TAB)
                 }
 
-                GhosttyExtraKey.Ctrl -> KeyButton(
-                    view,
-                    colors,
-                    label = "CTRL",
-                    containerColor = stickyContainerColor(ctrlState, colors),
-                    contentColor = stickyContentColor(ctrlState, colors),
-                ) {
-                    state.extraKeys.toggleCtrl()
-                }
+                GhosttyExtraKey.Ctrl -> TextKey(view, colors, "CTRL", ctrlState, extraKeys::toggleCtrl)
 
-                GhosttyExtraKey.Alt -> KeyButton(
-                    view,
-                    colors,
-                    label = "ALT",
-                    containerColor = stickyContainerColor(altState, colors),
-                    contentColor = stickyContentColor(altState, colors),
-                ) {
-                    state.extraKeys.toggleAlt()
-                }
+                GhosttyExtraKey.Alt -> TextKey(view, colors, "ALT", altState, extraKeys::toggleAlt)
 
-                GhosttyExtraKey.ArrowLeft -> ArrowKeyButton(view, colors, "◀") {
+                GhosttyExtraKey.Super -> TextKey(view, colors, "SUPER", superState, extraKeys::toggleSuper)
+
+                GhosttyExtraKey.ArrowLeft -> ArrowKey(view, colors, "◀", R.string.ghostty_key_left) {
                     view?.sendKey(KeyEvent.KEYCODE_DPAD_LEFT)
                 }
 
-                GhosttyExtraKey.ArrowUp -> ArrowKeyButton(view, colors, "▲") {
+                GhosttyExtraKey.ArrowUp -> ArrowKey(view, colors, "▲", R.string.ghostty_key_up) {
                     view?.sendKey(KeyEvent.KEYCODE_DPAD_UP)
                 }
 
-                GhosttyExtraKey.ArrowDown -> ArrowKeyButton(view, colors, "▼") {
+                GhosttyExtraKey.ArrowDown -> ArrowKey(view, colors, "▼", R.string.ghostty_key_down) {
                     view?.sendKey(KeyEvent.KEYCODE_DPAD_DOWN)
                 }
 
-                GhosttyExtraKey.ArrowRight -> ArrowKeyButton(view, colors, "▶") {
+                GhosttyExtraKey.ArrowRight -> ArrowKey(view, colors, "▶", R.string.ghostty_key_right) {
                     view?.sendKey(KeyEvent.KEYCODE_DPAD_RIGHT)
                 }
 
-                is GhosttyExtraKey.Symbol -> KeyButton(view, colors, label = key.text) {
+                is GhosttyExtraKey.Symbol -> TextKey(view, colors, key.text) {
                     view?.sendText(key.text)
                 }
 
-                GhosttyExtraKey.Paste -> KeyButton(view, colors, icon = pasteIcon) {
-                    view?.pasteFromClipboard()
+                GhosttyExtraKey.Paste -> KeyButton(
+                    view,
+                    Modifier.size(KEY_HEIGHT),
+                    colors.keyContainer,
+                    stringResource(android.R.string.paste),
+                    onPress = {
+                        extraKeys.consumeModifiers()
+                        view?.pasteFromClipboard()
+                    },
+                ) {
+                    Icon(
+                        imageVector = pasteIcon,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = colors.keyContent,
+                    )
                 }
 
                 GhosttyExtraKey.Divider -> KeyDivider(colors)
@@ -205,89 +224,135 @@ public fun GhosttyExtraKeysBar(
     }
 }
 
+private val KEY_HEIGHT = 36.dp
 private val keyShape = RoundedCornerShape(8.dp)
 
-private fun stickyContainerColor(state: StickyState, colors: GhosttyExtraKeysColors): Color = when (state) {
-    StickyState.INACTIVE -> colors.keyContainer
-    StickyState.ARMED -> colors.armedKeyContainer
-    StickyState.LOCKED -> colors.lockedKeyContainer
+@Composable
+private fun TextKey(
+    view: GhosttyTerminalView?,
+    colors: GhosttyExtraKeysColors,
+    label: String,
+    sticky: StickyState = StickyState.INACTIVE,
+    onPress: () -> Unit,
+) {
+    val containerColor = when (sticky) {
+        StickyState.INACTIVE -> colors.keyContainer
+        StickyState.ARMED -> colors.armedKeyContainer
+        StickyState.LOCKED -> colors.lockedKeyContainer
+    }
+    val contentColor = when (sticky) {
+        StickyState.INACTIVE -> colors.keyContent
+        StickyState.ARMED -> colors.armedKeyContent
+        StickyState.LOCKED -> colors.lockedKeyContent
+    }
+    KeyButton(
+        view,
+        Modifier.defaultMinSize(minWidth = 42.dp).height(KEY_HEIGHT),
+        containerColor,
+        label,
+        onPress = onPress,
+    ) {
+        Text(
+            text = label,
+            modifier = Modifier.padding(horizontal = 4.dp),
+            fontSize = if (label.length > 1) 10.sp else 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = FontFamily.Monospace,
+            color = contentColor,
+            maxLines = 1,
+        )
+    }
 }
 
-private fun stickyContentColor(state: StickyState, colors: GhosttyExtraKeysColors): Color = when (state) {
-    StickyState.INACTIVE -> colors.keyContent
-    StickyState.ARMED -> colors.armedKeyContent
-    StickyState.LOCKED -> colors.lockedKeyContent
+@Composable
+private fun ArrowKey(
+    view: GhosttyTerminalView?,
+    colors: GhosttyExtraKeysColors,
+    glyph: String,
+    @StringRes description: Int,
+    onPress: () -> Unit,
+) {
+    KeyButton(
+        view,
+        Modifier.size(KEY_HEIGHT),
+        colors.keyContainer,
+        stringResource(description),
+        repeatable = true,
+        onPress = onPress,
+    ) {
+        Text(
+            text = glyph,
+            fontSize = 12.sp,
+            color = colors.keyContent,
+            maxLines = 1,
+        )
+    }
 }
 
 @Composable
 private fun KeyButton(
     view: GhosttyTerminalView?,
-    colors: GhosttyExtraKeysColors,
-    label: String? = null,
-    icon: ImageVector? = null,
-    containerColor: Color = colors.keyContainer,
-    contentColor: Color = colors.keyContent,
+    modifier: Modifier,
+    containerColor: Color,
+    description: String,
+    repeatable: Boolean = false,
     onPress: () -> Unit,
+    content: @Composable () -> Unit,
 ) {
+    val currentView by rememberUpdatedState(view)
+    val currentOnPress by rememberUpdatedState(onPress)
     val interactionSource = remember { MutableInteractionSource() }
     Surface(
-        modifier = if (icon != null) {
-            Modifier.size(36.dp)
-        } else {
-            Modifier.defaultMinSize(minWidth = 42.dp).height(36.dp)
-        }
+        modifier = modifier
             .clip(keyShape)
             .indication(interactionSource, ripple())
-            .ghosttyExtraKey(view, interactionSource = interactionSource, onPress = onPress),
+            .pointerInput(repeatable) {
+                coroutineScope {
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        val press = PressInteraction.Press(down.position)
+                        launch { interactionSource.emit(press) }
+                        var repeated = false
+                        val repeatJob = if (repeatable) {
+                            launch {
+                                delay(REPEAT_START_DELAY_MS)
+                                repeated = true
+                                while (true) {
+                                    currentOnPress()
+                                    delay(REPEAT_INTERVAL_MS)
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                        val up = waitForUpOrCancellation()
+                        repeatJob?.cancel()
+                        launch {
+                            interactionSource.emit(
+                                if (up != null) PressInteraction.Release(press) else PressInteraction.Cancel(press),
+                            )
+                        }
+                        if (up != null) {
+                            up.consume()
+                            if (!repeated) currentOnPress()
+                            currentView?.requestFocus()
+                        }
+                    }
+                }
+            }
+            .clearAndSetSemantics {
+                role = Role.Button
+                contentDescription = description
+                onClick {
+                    currentOnPress()
+                    true
+                }
+            },
         shape = keyShape,
         color = containerColor,
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
-            if (icon != null) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = contentColor,
-                )
-            } else if (label != null) {
-                Text(
-                    text = label,
-                    fontSize = if (label.length > 1) 10.sp else 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace,
-                    color = contentColor,
-                    maxLines = 1,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ArrowKeyButton(
-    view: GhosttyTerminalView?,
-    colors: GhosttyExtraKeysColors,
-    label: String,
-    onPress: () -> Unit,
-) {
-    val interactionSource = remember { MutableInteractionSource() }
-    Surface(
-        modifier = Modifier
-            .size(36.dp)
-            .clip(keyShape)
-            .indication(interactionSource, ripple())
-            .ghosttyExtraKey(view, repeatable = true, interactionSource = interactionSource, onPress = onPress),
-        shape = keyShape,
-        color = colors.keyContainer,
-    ) {
         Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = label,
-                fontSize = 12.sp,
-                color = colors.keyContent,
-                maxLines = 1,
-            )
+            content()
         }
     }
 }
@@ -318,53 +383,5 @@ private val pasteIcon: ImageVector = ImageVector.Builder(
     fill = SolidColor(Color.Black),
 ).build()
 
-/**
- * Handles presses on an extra keys button: fires [onPress] on touch down, repeats it while held
- * when [repeatable] is set, and returns focus to [view] on release so the button does not take
- * the input target away from the terminal. The gesture consumes the touch, so the button must not
- * also be clickable; pass an [interactionSource] to drive `Modifier.indication` from it instead.
- */
-internal fun Modifier.ghosttyExtraKey(
-    view: GhosttyTerminalView?,
-    repeatable: Boolean = false,
-    interactionSource: MutableInteractionSource? = null,
-    onPress: () -> Unit,
-): Modifier = composed {
-    val currentView = rememberUpdatedState(view)
-    val currentOnPress = rememberUpdatedState(onPress)
-    pointerInput(repeatable, interactionSource) {
-        coroutineScope {
-            awaitEachGesture {
-                val down = awaitFirstDown()
-                down.consume()
-                val press = PressInteraction.Press(down.position)
-                if (interactionSource != null) launch { interactionSource.emit(press) }
-                currentOnPress.value()
-                val repeatJob = if (repeatable) {
-                    launch {
-                        delay(REPEAT_START_DELAY_MS)
-                        while (isActive) {
-                            currentOnPress.value()
-                            delay(REPEAT_INTERVAL_MS)
-                        }
-                    }
-                } else {
-                    null
-                }
-                val up = waitForUpOrCancellation()
-                repeatJob?.cancel()
-                if (interactionSource != null) {
-                    launch {
-                        interactionSource.emit(
-                            if (up != null) PressInteraction.Release(press) else PressInteraction.Cancel(press),
-                        )
-                    }
-                }
-                currentView.value?.requestFocus()
-            }
-        }
-    }
-}
-
-private const val REPEAT_START_DELAY_MS = 400L
-private const val REPEAT_INTERVAL_MS = 80L
+private const val REPEAT_START_DELAY_MS = 350L
+private const val REPEAT_INTERVAL_MS = 50L

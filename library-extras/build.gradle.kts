@@ -24,7 +24,7 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }
 
-apply<GhosttyAssetsPlugin>()
+ghosttyAssets(androidComponents.sdkComponents.ndkDirectory)
 
 mavenPublishing {
     publishToMavenCentral()

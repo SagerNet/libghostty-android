@@ -1,0 +1,209 @@
+diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
+index b58655659..bcc00d09d 100644
+--- a/include/ghostty/vt/terminal.h
++++ b/include/ghostty/vt/terminal.h
+@@ -2010,7 +2010,10 @@ typedef void (*GhosttyTerminalTitleChangedFn)(GhosttyTerminal terminal,
+  *   - the program resets mode 2026
+  *   - the terminal is fully reset, by the program (RIS) or by
+  *     ghostty_terminal_reset()
+- *   - the terminal is resized with ghostty_terminal_resize()
++ *
++ * A resize with ghostty_terminal_resize() does not end a hold: the
++ * program may be in the middle of a frame, and it ends the hold itself
++ * once it has redrawn for the new size.
+  *
+  * The two calls always come in pairs. Setting the mode while a hold is
+  * already active does nothing, and neither does resetting it when there
+@@ -3270,12 +3273,10 @@ GHOSTTY_API void ghostty_terminal_reset(GhosttyTerminal terminal);
+  * left as is, but everything below still applies.
+  *
+  * This also updates the terminal's pixel dimensions (used for image
+- * protocols and size reports), disables synchronized output mode (allowed
+- * by the spec so that resize results are shown immediately), and sends an
+- * in-band size report if mode 2048 is enabled.
+- *
+- * If synchronized output was enabled, the GHOSTTY_TERMINAL_OPT_RENDER_HOLD
+- * callback is invoked to report that the hold ended.
++ * protocols and size reports) and sends an in-band size report if mode
++ * 2048 is enabled. Synchronized output mode is left as it is, so a frame
++ * the program is in the middle of drawing stays hidden, and any active
++ * render hold continues until the program ends it.
+  *
+  * @param terminal The terminal handle (NULL returns GHOSTTY_INVALID_VALUE)
+  * @param cols New width in cells (must be greater than zero)
+diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
+index 8b2db5654..71099f6f0 100644
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -4136,7 +4136,9 @@ const resize_tw = tripwire.module(enum {
+ ///
+ ///   - If the column count changes, tabstops are reset.
+ ///   - The scroll region is always reset
+-///   - Synchronized output mode is reset for every successful resize.
++///   - Synchronized output mode is left as the program set it. A resize
++///     must not present the half-drawn frame the mode is hiding; whoever
++///     drives the terminal still ends a transaction nobody finishes.
+ ///
+ /// This handles errors gracefully and recovers the terminal back to
+ /// a clean usable state.
+@@ -4159,16 +4161,14 @@ pub fn resize(
+     // Validate before changing any terminal state.
+     if (opts.cols == 0 or opts.rows == 0) return error.InvalidValue;
+ 
+-    // Pixel geometry and synchronized output are updated on every valid
+-    // resize attempt, including one that doesn't change the grid dimensions.
+-    // Save their old values so later allocation failures can roll them back.
++    // Pixel geometry is updated on every valid resize attempt, including
++    // one that doesn't change the grid dimensions. Save the old values so
++    // later allocation failures can roll them back.
+     const old_width_px = self.width_px;
+     const old_height_px = self.height_px;
+-    const old_synchronized_output = self.modes.get(.synchronized_output);
+     errdefer {
+         self.width_px = old_width_px;
+         self.height_px = old_height_px;
+-        self.modes.set(.synchronized_output, old_synchronized_output);
+     }
+ 
+     // If our pixel geometry was set, then we set it even if our rows/cols
+@@ -4186,8 +4186,6 @@ pub fn resize(
+         ) catch std.math.maxInt(u32);
+     }
+ 
+-    self.modes.set(.synchronized_output, false);
+-
+     // If our cols/rows didn't change, skip grid work but still apply pixels.
+     if (self.cols == opts.cols and self.rows == opts.rows) return;
+ 
+@@ -4499,7 +4497,7 @@ test "Terminal setScrollback only affects primary screen" {
+     try testing.expectEqual(alternate, t.screens.active);
+ }
+ 
+-test "Terminal: resize resets synchronized output" {
++test "Terminal: resize preserves synchronized output" {
+     const alloc = testing.allocator;
+     const io_impl = testing.io;
+     var t = try init(io_impl, alloc, .{ .cols = 10, .rows = 5 });
+@@ -4507,7 +4505,7 @@ test "Terminal: resize resets synchronized output" {
+ 
+     t.modes.set(.synchronized_output, true);
+     try t.resize(alloc, .{ .cols = 10, .rows = 5 });
+-    try testing.expect(!t.modes.get(.synchronized_output));
++    try testing.expect(t.modes.get(.synchronized_output));
+ }
+ 
+ test "Terminal: resize rejects zero dimensions before mutation" {
+@@ -4687,7 +4685,7 @@ test "Terminal: resize failure paths preserve consistent state" {
+             try testing.expectEqual(@as(size.CellCountInt, 4), t.rows);
+             try testing.expectEqual(@as(u32, 4617), t.width_px);
+             try testing.expectEqual(@as(u32, 72), t.height_px);
+-            try testing.expect(!t.modes.get(.synchronized_output));
++            try testing.expect(t.modes.get(.synchronized_output));
+             try testing.expect(t.flags.dirty.clear);
+             try testing.expectEqual(@as(size.CellCountInt, 513), primary.pages.cols);
+             try testing.expectEqual(@as(size.CellCountInt, 4), primary.pages.rows);
+diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
+index 5f047f489..bed481bec 100644
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -5456,7 +5456,8 @@ test "set render_hold callback" {
+     try testing.expectEqualSlices(bool, &.{ true, false }, S.events[0..S.len]);
+     try testing.expectEqual(@as(?*anyopaque, @ptrCast(&sentinel)), S.last_userdata);
+ 
+-    // Resize and reset turn the mode off and end the hold.
++    // A resize keeps the mode, so the hold runs on and the second set
++    // lands inside it; the reset turns the mode off and ends the hold.
+     const begin = "\x1b[?2026h";
+     S.len = 0;
+     vt_write(t, begin, begin.len);
+@@ -5464,7 +5465,7 @@ test "set render_hold callback" {
+     vt_write(t, begin, begin.len);
+     reset(t);
+     reset(t);
+-    try testing.expectEqualSlices(bool, &.{ true, false, true, false }, S.events[0..S.len]);
++    try testing.expectEqualSlices(bool, &.{ true, false }, S.events[0..S.len]);
+ 
+     // Changing the mode ourselves (e.g. for a timeout) isn't reported.
+     S.len = 0;
+@@ -7450,7 +7451,7 @@ test "resize pixel overflow saturates" {
+     try testing.expectEqual(std.math.maxInt(u32), zt.height_px);
+ }
+ 
+-test "resize disables synchronized output" {
++test "resize preserves synchronized output" {
+     var t: Terminal = null;
+     try testing.expectEqual(Result.success, new(
+         &lib.alloc.test_allocator,
+@@ -7463,9 +7464,9 @@ test "resize disables synchronized output" {
+     const zt = t.?.terminal;
+     zt.modes.set(.synchronized_output, true);
+ 
+-    // The terminal-level reset must run even if grid work is unnecessary.
++    // A resize with unchanged cell dimensions keeps synchronized output.
+     try testing.expectEqual(Result.success, resize(t, 80, 24, 9, 18));
+-    try testing.expect(!zt.modes.get(.synchronized_output));
++    try testing.expect(zt.modes.get(.synchronized_output));
+ }
+ 
+ test "resize sends in-band size report" {
+diff --git a/src/terminal/stream_terminal.zig b/src/terminal/stream_terminal.zig
+index aa61fb9eb..b80e64b4c 100644
+--- a/src/terminal/stream_terminal.zig
++++ b/src/terminal/stream_terminal.zig
+@@ -312,8 +312,8 @@ pub const Handler = struct {
+         ///
+         /// Today the only source of a hold is synchronized output (mode
+         /// 2026). The hold begins when VT input sets the mode. It ends
+-        /// when VT input resets the mode, on a full reset, and on a resize
+-        /// through `Handler.resize`. The calls always come in pairs:
++        /// when VT input resets the mode or on a full reset. A resize
++        /// preserves the hold. The calls always come in pairs:
+         /// setting the mode during a hold does nothing, and neither does
+         /// resetting it when there is no hold. Writing `terminal.modes`
+         /// directly never calls this.
+@@ -521,10 +521,10 @@ pub const Handler = struct {
+     /// because it also handles the side effects like mode 2048 in-band
+     /// size reports if write_pty is set.
+     pub fn resize(self: *Handler, value: Terminal.Resize) !void {
+-        // Resize always turns off synchronized output, ending its hold.
++        // A resize keeps synchronized output active until the program ends it.
+         const sync = self.terminal.modes.get(.synchronized_output);
+         try self.terminal.resize(self.terminal.gpa(), value);
+-        if (sync) self.renderHold(false);
++        if (sync and !self.terminal.modes.get(.synchronized_output)) self.renderHold(false);
+ 
+         // Mode 2048 reports require complete, current cell pixel geometry.
+         const cell_size = value.cell_size_px orelse return;
+@@ -2418,11 +2418,13 @@ test "render hold effect fires on synchronized output transitions only" {
+     s.nextSlice("\x1b[?2026h\x1bc\x1bc");
+     try testing.expectEqualSlices(bool, &.{ true, false }, S.events[0..S.len]);
+ 
+-    // Resize
++    // Resize preserves the hold; an explicit reset ends it once.
+     S.len = 0;
+     s.nextSlice("\x1b[?2026h");
+     try s.handler.resize(.{ .cols = 80, .rows = 24 });
+     try s.handler.resize(.{ .cols = 80, .rows = 24 });
++    try testing.expectEqualSlices(bool, &.{true}, S.events[0..S.len]);
++    s.nextSlice("\x1b[?2026l");
+     try testing.expectEqualSlices(bool, &.{ true, false }, S.events[0..S.len]);
+ }
+ 
+@@ -2475,7 +2477,7 @@ test "render hold effect can snapshot the frame when the hold begins" {
+     try testing.expectEqual('Z', S.char(0, 2));
+ }
+ 
+-test "resize clears synchronized output on unchanged cell dimensions" {
++test "resize preserves synchronized output on unchanged cell dimensions" {
+     var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 80, .rows = 24 });
+     defer t.deinit(testing.allocator);
+ 
+@@ -2489,7 +2491,7 @@ test "resize clears synchronized output on unchanged cell dimensions" {
+         .cell_size_px = .{ .width = 9, .height = 18 },
+     });
+ 
+-    try testing.expect(!t.modes.get(.synchronized_output));
++    try testing.expect(t.modes.get(.synchronized_output));
+     try testing.expectEqual(@as(u32, 720), t.width_px);
+     try testing.expectEqual(@as(u32, 432), t.height_px);
+ }

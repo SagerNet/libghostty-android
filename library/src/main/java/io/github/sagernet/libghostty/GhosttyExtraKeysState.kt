@@ -16,8 +16,12 @@ public class GhosttyExtraKeysState {
     private val _alt = MutableStateFlow(StickyState.INACTIVE)
     public val alt: StateFlow<StickyState> = _alt.asStateFlow()
 
+    private val _superKey = MutableStateFlow(StickyState.INACTIVE)
+    public val superKey: StateFlow<StickyState> = _superKey.asStateFlow()
+
     private var lastCtrlTapTime = 0L
     private var lastAltTapTime = 0L
+    private var lastSuperTapTime = 0L
 
     public fun toggleCtrl() {
         val now = SystemClock.uptimeMillis()
@@ -31,15 +35,23 @@ public class GhosttyExtraKeysState {
         lastAltTapTime = now
     }
 
+    public fun toggleSuper() {
+        val now = SystemClock.uptimeMillis()
+        _superKey.value = toggleModifier(_superKey.value, now, lastSuperTapTime)
+        lastSuperTapTime = now
+    }
+
     public fun consumeModifiers() {
         if (_ctrl.value == StickyState.ARMED) _ctrl.value = StickyState.INACTIVE
         if (_alt.value == StickyState.ARMED) _alt.value = StickyState.INACTIVE
+        if (_superKey.value == StickyState.ARMED) _superKey.value = StickyState.INACTIVE
     }
 
     public fun currentMetaState(): Int {
         var metaState = 0
         if (_ctrl.value != StickyState.INACTIVE) metaState = metaState or KeyEvent.META_CTRL_ON
         if (_alt.value != StickyState.INACTIVE) metaState = metaState or KeyEvent.META_ALT_ON
+        if (_superKey.value != StickyState.INACTIVE) metaState = metaState or KeyEvent.META_META_ON
         return metaState
     }
 

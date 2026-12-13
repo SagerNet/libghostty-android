@@ -2,7 +2,12 @@
     <string name="ghostty_paste_unsafe_title">Įklijuoti šį tekstą?</string>
     <string name="ghostty_paste_unsafe_message">Iškarpinės tekste yra eilučių lūžių arba escape seka, užbaigianti įklijavimo režimą. Apvalkalas vykdo kiekvieną eilutę kaip komandą.</string>
     <string name="ghostty_open_link">Atverti nuorodą</string>
+    <string name="ghostty_select">Pasirinkti</string>
     <string name="ghostty_clipboard_read_title">Leisti prieigą prie iškarpinės?</string>
     <string name="ghostty_clipboard_read_message">Nuotolinė programa prašo iškarpinės turinio. Į tolesnes užklausas šiame seanse bus atsakoma neklausiant.</string>
     <string name="ghostty_clipboard_read_allow">Leisti</string>
+    <string name="ghostty_key_left">Rodyklė kairėn</string>
+    <string name="ghostty_key_up">Rodyklė aukštyn</string>
+    <string name="ghostty_key_down">Rodyklė žemyn</string>
+    <string name="ghostty_key_right">Rodyklė dešinėn</string>
 </resources>

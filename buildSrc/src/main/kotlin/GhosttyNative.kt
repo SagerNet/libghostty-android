@@ -1,12 +1,13 @@
 import java.io.File
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
-import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.Directory
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.FileSystemOperations
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
@@ -41,6 +42,13 @@ abstract class GhosttyZigBuildTask @Inject constructor(
     @get:Internal
     abstract val cacheDir: DirectoryProperty
 
+    @get:Internal
+    abstract val ndkDirectory: DirectoryProperty
+
+    @get:Input
+    val ndkPath: String
+        get() = ndkDirectory.get().asFile.absolutePath
+
     @get:OutputDirectory
     abstract val libDir: DirectoryProperty
 
@@ -60,6 +68,7 @@ abstract class GhosttyZigBuildTask @Inject constructor(
                     "--prefix", prefix.absolutePath,
                 )
             )
+            environment("ANDROID_NDK_HOME", ndkPath)
         }
         val lib = libDir.get().asFile
         fileSystemOperations.delete { delete(lib) }
@@ -93,29 +102,28 @@ internal val ghosttyAbis = listOf(
     GhosttyAbi("x86", "x86-linux-android.21", "ghosttyBuildX86"),
 )
 
-class GhosttyNativePlugin : Plugin<Project> {
-    override fun apply(project: Project) {
-        val env = GhosttyEnv(project)
-        val ghosttyVtDir = project.layout.buildDirectory.dir("ghostty-vt")
+fun Project.ghosttyNative(ndkDirectory: Provider<Directory>) {
+    val env = GhosttyEnv(this, ndkDirectory)
+    val ghosttyVtDir = layout.buildDirectory.dir("ghostty-vt")
 
-        val ghosttyBuildTasks = ghosttyAbis.map { (abi, target, taskName) ->
-            project.tasks.register<GhosttyZigBuildTask>(taskName) {
-                dependsOn(env.source)
-                zigTarget.set(target)
-                commit.set(env.commit)
-                patches.from(env.patches)
-                sourceDir.set(env.sourceDir)
-                prefixDir.set(env.buildDir.map { it.dir("out-$abi") })
-                cacheDir.set(env.cacheDir)
-                libDir.set(ghosttyVtDir.map { it.dir(abi) })
-                if (abi == "arm64-v8a") {
-                    includeDir.set(ghosttyVtDir.map { it.dir("include") })
-                }
+    val ghosttyBuildTasks = ghosttyAbis.map { (abi, target, taskName) ->
+        tasks.register<GhosttyZigBuildTask>(taskName) {
+            dependsOn(env.source)
+            zigTarget.set(target)
+            commit.set(env.commit)
+            patches.from(env.patches)
+            sourceDir.set(env.sourceDir)
+            prefixDir.set(env.buildDir.map { it.dir("out-$abi") })
+            cacheDir.set(env.cacheDir)
+            this.ndkDirectory.set(env.ndkDirectory)
+            libDir.set(ghosttyVtDir.map { it.dir(abi) })
+            if (abi == "arm64-v8a") {
+                includeDir.set(ghosttyVtDir.map { it.dir("include") })
             }
         }
+    }
 
-        project.tasks.named("preBuild") {
-            dependsOn(ghosttyBuildTasks)
-        }
+    tasks.named("preBuild") {
+        dependsOn(ghosttyBuildTasks)
     }
 }

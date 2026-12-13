@@ -2,11 +2,12 @@ import java.io.File
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
-import org.gradle.api.Plugin
 import org.gradle.api.Project
+import org.gradle.api.file.Directory
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.FileSystemOperations
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.OutputDirectory
@@ -123,27 +124,25 @@ abstract class GhosttyTerminfoTask @Inject constructor(
     }
 }
 
-class GhosttyAssetsPlugin : Plugin<Project> {
-    override fun apply(project: Project) {
-        val env = GhosttyEnv(project)
-        val ghosttyAssetsDir = project.layout.buildDirectory.dir("ghostty-assets")
+fun Project.ghosttyAssets(ndkDirectory: Provider<Directory>) {
+    val env = GhosttyEnv(this, ndkDirectory)
+    val ghosttyAssetsDir = layout.buildDirectory.dir("ghostty-assets")
 
-        val ghosttyThemes = project.tasks.register<GhosttyThemesTask>("ghosttyThemes") {
-            dependsOn(env.source)
-            commit.set(env.commit)
-            sourceDir.set(env.sourceDir)
-            themesDir.set(ghosttyAssetsDir.map { it.dir("ghostty-themes") })
-        }
+    val ghosttyThemes = tasks.register<GhosttyThemesTask>("ghosttyThemes") {
+        dependsOn(env.source)
+        commit.set(env.commit)
+        sourceDir.set(env.sourceDir)
+        themesDir.set(ghosttyAssetsDir.map { it.dir("ghostty-themes") })
+    }
 
-        val ghosttyTerminfo = project.tasks.register<GhosttyTerminfoTask>("ghosttyTerminfo") {
-            dependsOn(env.source)
-            commit.set(env.commit)
-            sourceDir.set(env.sourceDir)
-            terminfoDir.set(ghosttyAssetsDir.map { it.dir("ghostty-terminfo") })
-        }
+    val ghosttyTerminfo = tasks.register<GhosttyTerminfoTask>("ghosttyTerminfo") {
+        dependsOn(env.source)
+        commit.set(env.commit)
+        sourceDir.set(env.sourceDir)
+        terminfoDir.set(ghosttyAssetsDir.map { it.dir("ghostty-terminfo") })
+    }
 
-        project.tasks.named("preBuild") {
-            dependsOn(ghosttyThemes, ghosttyTerminfo)
-        }
+    tasks.named("preBuild") {
+        dependsOn(ghosttyThemes, ghosttyTerminfo)
     }
 }

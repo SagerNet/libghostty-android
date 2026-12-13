@@ -32,33 +32,7 @@ public object GhosttyThemeStore {
         }
 
     public fun loadTheme(context: Context, name: String): GhosttyTheme? = try {
-        var foreground: Int? = null
-        var background: Int? = null
-        var cursorColor: Int? = null
-        var selectionBackground: Int? = null
-        var selectionForeground: Int? = null
-        val palette = arrayOfNulls<Int>(256)
-        context.assets.open("ghostty-themes/$name").bufferedReader().forEachLine { line ->
-            val fields = line.split('=', limit = 2)
-            if (fields.size < 2) return@forEachLine
-            val key = fields[0].trim()
-            val value = fields[1].trim()
-            when (key) {
-                "palette" -> {
-                    val entry = value.split('=', limit = 2)
-                    val index = if (entry.size < 2) null else entry[0].trim().toIntOrNull()
-                    if (index != null && index in 0..255) {
-                        palette[index] = GhosttyColors.parse(entry[1].trim())
-                    }
-                }
-                "foreground" -> foreground = GhosttyColors.parse(value)
-                "background" -> background = GhosttyColors.parse(value)
-                "cursor-color" -> cursorColor = GhosttyColors.parse(value)
-                "selection-background" -> selectionBackground = GhosttyColors.parse(value)
-                "selection-foreground" -> selectionForeground = GhosttyColors.parse(value)
-            }
-        }
-        GhosttyTheme(foreground, background, cursorColor, selectionBackground, selectionForeground, palette.toList())
+        GhosttyCustomConfig.parse(context.assets.open("ghostty-themes/$name").bufferedReader().use { it.readText() }).theme
     } catch (e: Exception) {
         Log.e(TAG, "load theme $name", e)
         null

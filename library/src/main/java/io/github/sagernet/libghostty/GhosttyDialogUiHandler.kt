@@ -33,19 +33,4 @@ public class GhosttyDialogUiHandler : GhosttyUiHandler {
             }
             .show()
     }
-
-    override fun showLinkMenu(context: Context, url: String, openLink: () -> Unit, copyUrl: () -> Unit) {
-        AlertDialog.Builder(context)
-            .setTitle(url)
-            .setItems(
-                arrayOf(
-                    context.getString(R.string.ghostty_open_link),
-                    context.getString(android.R.string.copyUrl),
-                ),
-            ) { _, which ->
-                if (which == 0) openLink() else copyUrl()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
 }

@@ -1,0 +1,35 @@
+diff --git a/include/ghostty/vt/sys.h b/include/ghostty/vt/sys.h
+index 24f43c3ac..b0ee71494 100644
+--- a/include/ghostty/vt/sys.h
++++ b/include/ghostty/vt/sys.h
+@@ -224,6 +224,8 @@ typedef enum GHOSTTY_ENUM_TYPED {
+      * Graphics Protocol. When cleared (NULL value), PNG decoding is
+      * unsupported and PNG image data will be rejected.
+      *
++     * On Android, a built-in decoder is installed until this is set.
++     *
+      * Input type: GhosttySysDecodePngFn (function pointer, or NULL)
+      */
+     GHOSTTY_SYS_OPT_DECODE_PNG = 2,
+diff --git a/src/terminal/sys.zig b/src/terminal/sys.zig
+index 3f6b5017d..f85fd6de6 100644
+--- a/src/terminal/sys.zig
++++ b/src/terminal/sys.zig
+@@ -9,6 +9,7 @@
+ //! swap out implementations as needed at startup to provide their own
+ //! implementations.
+ const std = @import("std");
++const builtin = @import("builtin");
+ const Allocator = std.mem.Allocator;
+ const build_options = @import("terminal_options");
+ 
+@@ -16,7 +17,8 @@ const build_options = @import("terminal_options");
+ /// and the exact semantics are up to callers. For example, the Kitty Graphics
+ /// Protocol will work but cannot accept PNG images.
+ pub var decode_png: ?DecodePngFn = png: {
+-    if (build_options.artifact == .lib) break :png null;
++    if (build_options.artifact == .lib and
++        !(builtin.target.abi.isAndroid() and build_options.kitty_graphics)) break :png null;
+     break :png &decodePngWuffs;
+ };
+ 

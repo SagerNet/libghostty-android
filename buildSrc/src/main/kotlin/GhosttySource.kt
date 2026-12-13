@@ -5,9 +5,11 @@ import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.Directory
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
@@ -38,6 +40,9 @@ abstract class GhosttySourceTask @Inject constructor(
 
     @get:Internal
     abstract val cacheDir: DirectoryProperty
+
+    @get:Internal
+    abstract val ndkDirectory: DirectoryProperty
 
     init {
         outputs.upToDateWhen { (it as GhosttySourceTask).isCurrent() }
@@ -91,6 +96,7 @@ abstract class GhosttySourceTask @Inject constructor(
                         "--cache-dir", cacheDir.get().asFile.absolutePath,
                     )
                 )
+                environment("ANDROID_NDK_HOME", ndkDirectory.get().asFile.absolutePath)
                 standardOutput = ByteArrayOutputStream()
             }
         }
@@ -122,7 +128,11 @@ abstract class GhosttySourceTask @Inject constructor(
 
 const val GHOSTTY_SUBMODULE = "ghostty"
 
-internal val GHOSTTY_BUILD_OPTIONS = listOf("-Demit-lib-vt", "-Dsimd=false")
+internal val GHOSTTY_BUILD_OPTIONS = listOf(
+    "-Demit-lib-vt",
+    "-Dsimd=true",
+    "-Dlib-version-string=1.1.0",
+)
 
 fun ghosttyCommit(project: Project): String {
     val entry = project.providers.exec {
@@ -133,7 +143,7 @@ fun ghosttyCommit(project: Project): String {
         ?: throw GradleException("$GHOSTTY_SUBMODULE is not registered as a submodule")
 }
 
-internal class GhosttyEnv(project: Project) {
+internal class GhosttyEnv(project: Project, val ndkDirectory: Provider<Directory>) {
     val commit: String = ghosttyCommit(project)
     val patches = project.rootProject.layout.projectDirectory.dir("patches/ghostty")
         .asFileTree.matching {
@@ -159,6 +169,7 @@ internal class GhosttyEnv(project: Project) {
                 sourceDir.set(this@GhosttyEnv.sourceDir)
                 fetchTargets.set(ghosttyAbis.map { it.zigTarget })
                 cacheDir.set(this@GhosttyEnv.cacheDir)
+                ndkDirectory.set(this@GhosttyEnv.ndkDirectory)
             }
         }
     }
