@@ -4,10 +4,9 @@ import io.github.sagernet.libghostty.GhosttyColors
 import io.github.sagernet.libghostty.GhosttyCursorStyle
 import io.github.sagernet.libghostty.GhosttyTheme
 
-/** The settings of ghostty configuration text that this library applies; empty and null values were not set. */
 public data class GhosttyCustomConfig(
     val theme: GhosttyTheme,
-    val fontFamily: String,
+    val fontFamily: String?,
     val cursorStyle: GhosttyCursorStyle?,
     val cursorBlink: Boolean?,
 ) {
@@ -19,7 +18,7 @@ public data class GhosttyCustomConfig(
             var selectionBackground: Int? = null
             var selectionForeground: Int? = null
             val palette = arrayOfNulls<Int>(256)
-            var fontFamily = ""
+            var fontFamily: String? = null
             var cursorStyle: GhosttyCursorStyle? = null
             var cursorBlink: Boolean? = null
             for (rawLine in text.lineSequence()) {
@@ -48,7 +47,10 @@ public data class GhosttyCustomConfig(
 
                     "selection-foreground" -> selectionForeground = GhosttyColors.parse(value)
 
-                    "font-family" -> if (value.isEmpty() || fontFamily.isEmpty()) fontFamily = value
+                    "font-family" -> when {
+                        value.isEmpty() -> fontFamily = null
+                        fontFamily == null -> fontFamily = value
+                    }
 
                     "cursor-style" -> cursorStyle = when (value) {
                         "block" -> GhosttyCursorStyle.BLOCK

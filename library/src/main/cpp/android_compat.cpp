@@ -26,11 +26,11 @@ AndroidCompat load() {
   return compat;
 }
 
-}  // namespace
+}
 
 const AndroidCompat& AndroidCompat::get() {
   static const AndroidCompat compat = load();
   return compat;
 }
 
-}  // namespace ghostty_android
+}

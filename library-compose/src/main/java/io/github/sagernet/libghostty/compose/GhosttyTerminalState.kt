@@ -29,13 +29,33 @@ public class GhosttyTerminalState : GhosttyUiHandler {
         class ClipboardRead(val respond: (approved: Boolean) -> Unit) : DialogRequest
     }
 
+    internal var dialogsAttached = false
     internal var dialogRequest: DialogRequest? by mutableStateOf(null)
+        private set
+
+    internal fun dismissDialog() {
+        val request = dialogRequest
+        dialogRequest = null
+        if (request is DialogRequest.ClipboardRead) request.respond(false)
+    }
+
+    internal fun confirm(request: DialogRequest) {
+        if (dialogRequest !== request) return
+        dialogRequest = null
+        when (request) {
+            is DialogRequest.UnsafePaste -> request.paste()
+            is DialogRequest.ClipboardRead -> request.respond(true)
+        }
+    }
 
     override fun confirmUnsafePaste(context: Context, paste: () -> Unit) {
+        dismissDialog()
         dialogRequest = DialogRequest.UnsafePaste(paste)
     }
 
     override fun requestClipboardRead(context: Context, respond: (approved: Boolean) -> Unit) {
+        if (!dialogsAttached) return respond(false)
+        dismissDialog()
         dialogRequest = DialogRequest.ClipboardRead(respond)
     }
 

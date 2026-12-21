@@ -12,7 +12,6 @@ public interface GhosttyUiHandler {
         paste()
     }
 
-    /** [respond] must be called exactly once. */
     public fun requestClipboardRead(context: Context, respond: (approved: Boolean) -> Unit) {
         respond(false)
     }

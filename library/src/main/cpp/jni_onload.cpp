@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <ghostty/vt.h>
 #include <android/log.h>
 
 #include "jni_registry.h"
@@ -12,6 +13,10 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   setJavaVm(vm);
   if (!registerSessionNatives(env) || !registerRendererNatives(env)) {
     __android_log_print(ANDROID_LOG_ERROR, kLogTag, "native registration failed");
+    return JNI_ERR;
+  }
+  if (ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG,
+                      reinterpret_cast<const void*>(&ghostty_sys_decode_png_wuffs)) != GHOSTTY_SUCCESS) {
     return JNI_ERR;
   }
   return JNI_VERSION_1_6;

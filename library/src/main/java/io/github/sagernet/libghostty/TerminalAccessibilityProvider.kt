@@ -88,7 +88,6 @@ internal class TerminalAccessibilityProvider(
         return createAccessibilityNodeInfo(focusedRow)
     }
 
-    // New output was parsed (SessionNative.UI_EVENT_CONTENT).
     fun onContentChanged() {
         if (announcePending) return
         announcePending = true

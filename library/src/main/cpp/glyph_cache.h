@@ -59,8 +59,8 @@ class GlyphBitmapCache {
  public:
   static GlyphBitmapCache& shared();
 
-  std::shared_ptr<const GlyphBitmap> find(int64_t fontKey, const GlyphKey& key) EXCLUDES(mutex_);
-  void insert(int64_t fontKey, const GlyphKey& key, std::shared_ptr<const GlyphBitmap> bitmap)
+  std::shared_ptr<const GlyphBitmap> find(int32_t fontKey, const GlyphKey& key) EXCLUDES(mutex_);
+  void insert(int32_t fontKey, const GlyphKey& key, std::shared_ptr<const GlyphBitmap> bitmap)
       EXCLUDES(mutex_);
   void trim(size_t maxBytes) EXCLUDES(mutex_);
 
@@ -69,7 +69,7 @@ class GlyphBitmapCache {
 
  private:
   struct Key {
-    int64_t fontKey;
+    int32_t fontKey;
     GlyphKey glyph;
 
     bool operator==(const Key&) const = default;
@@ -95,37 +95,45 @@ class GlyphBitmapCache {
 // destroyed on a render thread.
 class GlyphRasterizerBridge {
  public:
-  GlyphRasterizerBridge(JNIEnv* env, jobject rasterizer);
+  GlyphRasterizerBridge(JNIEnv* env, jobject rasterizer, int32_t fontKey, const CellMetrics& metrics);
   ~GlyphRasterizerBridge();
   GlyphRasterizerBridge(const GlyphRasterizerBridge&) = delete;
   GlyphRasterizerBridge& operator=(const GlyphRasterizerBridge&) = delete;
 
-  int64_t fontKey() const { return fontKey_; }
   const CellMetrics& metrics() const { return metrics_; }
 
-  // Fills `out` parallel to `keys` from GlyphBitmapCache, rasterizing all
-  // misses with one call into Java and inserting them. A batch larger than the
-  // rasterizer's scratch bitmap takes further calls. An entry is null when
-  // rasterization failed. No locks may be held by the caller.
   void rasterize(JNIEnv* env, std::span<const GlyphKey> keys,
                  std::vector<std::shared_ptr<const GlyphBitmap>>& out);
 
  private:
-  size_t extract(JNIEnv* env, jobject bitmap, std::span<const GlyphKey> keys, size_t from,
-                 std::vector<std::shared_ptr<const GlyphBitmap>>& out);
-
-  jobject rasterizer_ = nullptr;
-  jobject worker_ = nullptr;
+  jobject rasterizer_;
+  jobject worker_;
   jcharArray textArray_ = nullptr;
-  jintArray fieldArray_ = nullptr;
-  int64_t fontKey_ = 0;
-  CellMetrics metrics_{};
+  jintArray endsArray_ = nullptr;
+  jbyteArray stylesArray_ = nullptr;
+  jbyteArray spansArray_ = nullptr;
+  int32_t fontKey_;
+  CellMetrics metrics_;
   std::u16string text_;
-  std::vector<jint> fields_;
+  std::vector<jint> ends_;
+  std::vector<jbyte> styles_, spans_;
   std::vector<size_t> misses_;
+  std::vector<jint> xs_, ys_, widths_, heights_, lefts_, tops_;
+
+  struct Batch {
+    GlyphRasterizerBridge& bridge;
+    std::span<const GlyphKey> keys;
+    std::span<std::shared_ptr<const GlyphBitmap>> out;
+  };
+
+  friend jboolean commitGlyphBatch(JNIEnv*, jclass, jlong, jobject, jint, jint, jintArray,
+                                   jintArray, jintArray, jintArray, jintArray, jintArray);
 };
 
-// Caches the GlyphRasterizer method ids; called from JNI_OnLoad.
+jboolean commitGlyphBatch(JNIEnv* env, jclass, jlong context, jobject bitmap, jint from, jint end,
+                          jintArray xs, jintArray ys, jintArray widths, jintArray heights,
+                          jintArray lefts, jintArray tops);
+
 bool registerGlyphRasterizer(JNIEnv* env);
 
-}  // namespace ghostty_android
+}

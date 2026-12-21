@@ -30,6 +30,13 @@ dependencies {
     api("androidx.annotation:annotation:1.9.1")
 }
 
+androidComponents.onVariants { variant ->
+    val generateAbi = tasks.register<GhosttySessionAbi>("generate${variant.name.replaceFirstChar { it.uppercase() }}SessionAbi") {
+        header.set(layout.projectDirectory.file("src/main/cpp/session_abi.h"))
+    }
+    variant.sources.kotlin?.addGeneratedSourceDirectory(generateAbi, GhosttySessionAbi::sources)
+}
+
 ghosttyNative(androidComponents.sdkComponents.ndkDirectory)
 
 mavenPublishing {

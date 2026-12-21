@@ -7,8 +7,6 @@
 
 namespace ghostty_android {
 
-// NDK entry points newer than minSdk 21, resolved once with dlsym. A null
-// member means the running platform lacks it.
 struct AndroidCompat {
   AChoreographer* (*choreographerGetInstance)();
   void (*choreographerPostFrameCallback64)(AChoreographer*, AChoreographer_frameCallback64,
@@ -19,4 +17,4 @@ struct AndroidCompat {
   static const AndroidCompat& get();
 };
 
-}  // namespace ghostty_android
+}

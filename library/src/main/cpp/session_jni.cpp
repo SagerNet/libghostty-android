@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include "include/ghostty_android.h"
 #include "jni_registry.h"
 #include "jni_util.h"
 #include "session_native.h"
@@ -17,22 +17,17 @@ namespace {
 constexpr const char* kSessionNativeClass = "io/github/sagernet/libghostty/SessionNative";
 constexpr const char* kSessionClass = "io/github/sagernet/libghostty/GhosttyTerminalSession";
 
-// GhosttyTerminalSession callbacks, cached by registerSessionNatives.
 struct SessionCallbacks {
-  // ()V; Parse thread, when the UI event gate opens.
+  jclass selectionRange;
+  jmethodID newSelectionRange;
   jmethodID onUiEvents;
-  // ([B)V; Parse thread, protocol replies after the write chunk unlocked.
   jmethodID onWritePty;
-  // (Z)V; feeding thread on reaching the high watermark, Parse thread on
-  // draining to the low watermark, caller of discard/releaseBacklogForExit.
   jmethodID onBacklogChanged;
-  // (Z)Ljava/lang/String;; Parse thread, OSC 52 / OSC 5522 read; null denies.
   jmethodID onClipboardRead;
-  // ()Z; Parse thread, OSC 5522 target listing.
   jmethodID onClipboardHasText;
 } gCallbacks;
 
-NativeSession* session(jlong handle) { return reinterpret_cast<NativeSession*>(handle); }
+NativeSession* session(jlong handle) { return reinterpret_cast<SessionHandle*>(handle)->get(); }
 
 jbyteArray byteArrayOrNull(JNIEnv* env, bool encoded, const std::string& data) {
   return encoded ? newByteArray(env, data.data(), data.size()) : nullptr;
@@ -42,56 +37,74 @@ jstring stringOrNull(JNIEnv* env, const std::optional<std::string>& value) {
   return value.has_value() ? newStringFromUtf8(env, *value) : nullptr;
 }
 
-std::optional<uint32_t> optionalRgb(jint value) {
-  if (value < 0) return std::nullopt;
-  return static_cast<uint32_t>(value) & 0xFFFFFF;
+std::optional<GhosttyColorRgb> optionalRgb(jint argb) {
+  const auto color = static_cast<uint32_t>(argb);
+  if ((color >> 24) == 0) return std::nullopt;
+  return GhosttyColorRgb{static_cast<uint8_t>(color >> 16), static_cast<uint8_t>(color >> 8),
+                         static_cast<uint8_t>(color)};
+}
+
+jint toAndroidColor(GhosttyColorRgb color) {
+  return static_cast<jint>(0xFF000000u | (uint32_t{color.r} << 16) |
+                           (uint32_t{color.g} << 8) | color.b);
+}
+
+jlong sessionHandle(std::shared_ptr<NativeSession> native) {
+  return native ? reinterpret_cast<jlong>(new SessionHandle(std::move(native))) : 0;
+}
+
+std::optional<std::string> optionalString(JNIEnv* env, jstring text) {
+  if (!text) return std::nullopt;
+  return utf8FromString(env, text);
 }
 
 jlong create(JNIEnv* env, jclass, jobject owner, jint columns, jint rows, jlong maxScrollbackBytes,
-             jstring reportedVersion, jstring terminfoName, jint cursorStyle, jboolean cursorBlink,
-             jbyteArray snapshot) {
+             jstring reportedVersion, jstring terminfoName, jint cursorStyle, jboolean cursorBlink) {
   SessionConfig config{
       static_cast<uint16_t>(columns),
       static_cast<uint16_t>(rows),
       static_cast<uint64_t>(maxScrollbackBytes),
       utf8FromString(env, reportedVersion),
-      terminfoName != nullptr ? std::optional<std::string>(utf8FromString(env, terminfoName))
-                              : std::nullopt,
+      optionalString(env, terminfoName),
       cursorStyle,
       cursorBlink != JNI_FALSE,
   };
-  std::vector<uint8_t> snapshotBytes;
-  if (snapshot != nullptr) {
-    snapshotBytes.resize(static_cast<size_t>(env->GetArrayLength(snapshot)));
-    if (snapshotBytes.empty()) return 0;
-    env->GetByteArrayRegion(snapshot, 0, static_cast<jsize>(snapshotBytes.size()),
-                            reinterpret_cast<jbyte*>(snapshotBytes.data()));
-  }
-  return reinterpret_cast<jlong>(NativeSession::create(env, owner, config, snapshotBytes));
+  return sessionHandle(NativeSession::create(env, owner, config));
 }
 
-void destroy(JNIEnv* env, jclass, jlong handle) {
+jlong restore(JNIEnv* env, jclass, jobject owner, jbyteArray snapshot, jstring reportedVersion,
+              jstring terminfoName) {
+  const jsize size = env->GetArrayLength(snapshot);
+  if (size == 0) return 0;
+  std::vector<uint8_t> bytes(static_cast<size_t>(size));
+  env->GetByteArrayRegion(snapshot, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+  return sessionHandle(NativeSession::restore(env, owner, bytes, utf8FromString(env, reportedVersion),
+                                               optionalString(env, terminfoName)));
+}
+
+jlong feedHandle(JNIEnv*, jclass, jlong handle) { return session(handle)->feedHandle(); }
+
+void destroy(JNIEnv*, jclass, jlong handle) {
   uiThread.assertCurrent();
-  session(handle)->destroy(env);
+  std::unique_ptr<SessionHandle> slot(reinterpret_cast<SessionHandle*>(handle));
+  (*slot)->close();
 }
 
 void feedBuffer(JNIEnv* env, jclass, jlong handle, jobject buffer, jint offset, jint length,
                 jboolean replay) {
   const auto* base = static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
   if (base == nullptr) return;
-  session(handle)->feed(base + offset, static_cast<size_t>(length),
-                        replay ? FeedKind::Replay : FeedKind::Output);
+  session(handle)->outputQueue().feed(base + offset, static_cast<size_t>(length), replay != JNI_FALSE);
 }
 
 void feedArray(JNIEnv* env, jclass, jlong handle, jbyteArray data, jint offset, jint length,
                jboolean replay) {
-  NativeSession* target = session(handle);
-  auto* bytes = static_cast<const uint8_t*>(env->GetPrimitiveArrayCritical(data, nullptr));
-  if (bytes == nullptr) return;
-  const bool changed = target->enqueue(bytes + offset, static_cast<size_t>(length),
-                                       replay ? FeedKind::Replay : FeedKind::Output);
-  env->ReleasePrimitiveArrayCritical(data, const_cast<uint8_t*>(bytes), JNI_ABORT);
-  if (changed) target->syncBacklogState();
+  auto& queue = session(handle)->outputQueue();
+  queue.feed(replay != JNI_FALSE, static_cast<size_t>(length), [&](uint8_t* dest, size_t count) {
+    const auto size = static_cast<jsize>(count);
+    env->GetByteArrayRegion(data, offset, size, reinterpret_cast<jbyte*>(dest));
+    offset += size;
+  });
 }
 
 void enqueueExit(JNIEnv*, jclass, jlong handle, jint exitCode) {
@@ -127,7 +140,7 @@ jint progress(JNIEnv*, jclass, jlong handle) {
 }
 
 jint effectiveBackgroundColor(JNIEnv*, jclass, jlong handle) {
-  return static_cast<jint>(session(handle)->effectiveBackgroundColor());
+  return toAndroidColor(session(handle)->effectiveBackgroundColor());
 }
 
 jstring takeClipboardWrite(JNIEnv* env, jclass, jlong handle) {
@@ -152,6 +165,10 @@ jint exitCode(JNIEnv*, jclass, jlong handle) { return session(handle)->exitCode(
 
 void setContentEventsEnabled(JNIEnv*, jclass, jlong handle, jboolean enabled) {
   session(handle)->setContentEventsEnabled(enabled != JNI_FALSE);
+}
+
+void setClipboardReadPolicy(JNIEnv*, jclass, jlong handle, jint policy) {
+  session(handle)->setClipboardReadPolicy(policy);
 }
 
 void setClipboardWriteEnabled(JNIEnv*, jclass, jlong handle, jboolean enabled) {
@@ -204,11 +221,13 @@ jbyteArray encodeFocus(JNIEnv* env, jclass, jlong handle, jboolean gained) {
   return byteArrayOrNull(env, session(handle)->encodeFocus(gained != JNI_FALSE, out), out);
 }
 
-void resize(JNIEnv*, jclass, jlong handle, jint columns, jint rows, jint cellWidthPx,
-            jint cellHeightPx) {
+jbyteArray resize(JNIEnv* env, jclass, jlong handle, jint columns, jint rows, jint cellWidthPx,
+                  jint cellHeightPx) {
   uiThread.assertCurrent();
-  session(handle)->resize(static_cast<uint16_t>(columns), static_cast<uint16_t>(rows),
-                          static_cast<uint32_t>(cellWidthPx), static_cast<uint32_t>(cellHeightPx));
+  const auto replies = session(handle)->resize(
+      static_cast<uint16_t>(columns), static_cast<uint16_t>(rows), static_cast<uint32_t>(cellWidthPx),
+      static_cast<uint32_t>(cellHeightPx));
+  return byteArrayOrNull(env, !replies.empty(), replies);
 }
 
 void scrollViewport(JNIEnv*, jclass, jlong handle, jint deltaRows) {
@@ -221,26 +240,46 @@ void scrollToBottom(JNIEnv*, jclass, jlong handle) {
   session(handle)->scrollToBottom();
 }
 
-jboolean selectWord(JNIEnv*, jclass, jlong handle, jint column, jint row) {
-  uiThread.assertCurrent();
-  return session(handle)->selectWord(static_cast<uint16_t>(column), row);
+jobject newSelectionRange(JNIEnv* env, const std::optional<SelectionRange>& range) {
+  if (!range) return nullptr;
+  return env->NewObject(gCallbacks.selectionRange, gCallbacks.newSelectionRange,
+                        static_cast<jint>(range->startCol), range->startRow,
+                        static_cast<jint>(range->endCol), range->endRow);
 }
 
-jboolean selectLine(JNIEnv*, jclass, jlong handle, jint column, jint row) {
+jobject selectWord(JNIEnv* env, jclass, jlong handle, jint column, jint row, jboolean drag) {
   uiThread.assertCurrent();
-  return session(handle)->selectLine(static_cast<uint16_t>(column), row);
+  return newSelectionRange(env, session(handle)->selectWord(column, row, drag != JNI_FALSE));
 }
 
-jboolean selectAll(JNIEnv*, jclass, jlong handle) {
+jobject selectLine(JNIEnv* env, jclass, jlong handle, jint column, jint row) {
   uiThread.assertCurrent();
-  return session(handle)->selectAll();
+  return newSelectionRange(env, session(handle)->selectLine(column, row));
 }
 
-jboolean setSelection(JNIEnv*, jclass, jlong handle, jint anchorColumn, jint anchorRow,
-                      jint column, jint row) {
+jobject selectAll(JNIEnv* env, jclass, jlong handle) {
   uiThread.assertCurrent();
-  return session(handle)->setSelection(static_cast<uint16_t>(anchorColumn), anchorRow,
-                                       static_cast<uint16_t>(column), row);
+  return newSelectionRange(env, session(handle)->selectAll());
+}
+
+jobject beginSelectionDrag(JNIEnv* env, jclass, jlong handle, jboolean moveStart) {
+  uiThread.assertCurrent();
+  return newSelectionRange(env, session(handle)->beginSelectionDrag(moveStart != JNI_FALSE));
+}
+
+jboolean beginCellSelectionDrag(JNIEnv*, jclass, jlong handle, jint column, jint row) {
+  uiThread.assertCurrent();
+  return session(handle)->beginCellSelectionDrag(column, row);
+}
+
+jobject extendSelectionDrag(JNIEnv* env, jclass, jlong handle, jint column, jint row, jint scrollRows) {
+  uiThread.assertCurrent();
+  return newSelectionRange(env, session(handle)->extendSelectionDrag(column, row, scrollRows));
+}
+
+void endSelectionDrag(JNIEnv*, jclass, jlong handle) {
+  uiThread.assertCurrent();
+  session(handle)->endSelectionDrag();
 }
 
 void clearSelection(JNIEnv*, jclass, jlong handle) {
@@ -253,14 +292,9 @@ jstring selectionText(JNIEnv* env, jclass, jlong handle) {
   return stringOrNull(env, session(handle)->selectionText());
 }
 
-jintArray selectionRange(JNIEnv* env, jclass, jlong handle) {
+jobject selectionRange(JNIEnv* env, jclass, jlong handle) {
   uiThread.assertCurrent();
-  const std::optional<SelectionRange> range = session(handle)->selectionRange();
-  if (!range.has_value()) return nullptr;
-  const jint values[4] = {range->startCol, range->startRow, range->endCol, range->endRow};
-  jintArray out = env->NewIntArray(4);
-  if (out != nullptr) env->SetIntArrayRegion(out, 0, 4, values);
-  return out;
+  return newSelectionRange(env, session(handle)->selectionRange());
 }
 
 jstring hyperlinkAt(JNIEnv* env, jclass, jlong handle, jint column, jint row) {
@@ -281,10 +315,10 @@ jstring transcriptText(JNIEnv* env, jclass, jlong handle) {
   return newStringFromUtf8(env, session(handle)->transcriptText());
 }
 
-jbyteArray encodePaste(JNIEnv* env, jclass, jlong handle, jstring text, jboolean fromClipboard) {
+jbyteArray encodePaste(JNIEnv* env, jclass, jlong handle, jstring text, jint source) {
   uiThread.assertCurrent();
   const std::string out =
-      session(handle)->encodePaste(utf8FromString(env, text), fromClipboard != JNI_FALSE);
+      session(handle)->encodePaste(utf8FromString(env, text), static_cast<GhosttyPasteSource>(source));
   return byteArrayOrNull(env, !out.empty(), out);
 }
 
@@ -333,12 +367,12 @@ jbyteArray encodeSnapshot(JNIEnv* env, jclass, jlong handle) {
 
 void setSearchNeedle(JNIEnv* env, jclass, jlong handle, jstring needle) {
   uiThread.assertCurrent();
-  if (needle == nullptr) {
-    session(handle)->setSearchNeedle(std::nullopt);
-    return;
-  }
-  const std::string utf8 = utf8FromString(env, needle);
-  session(handle)->setSearchNeedle(std::string_view(utf8));
+  session(handle)->setSearchNeedle(utf8FromString(env, needle));
+}
+
+void closeSearch(JNIEnv*, jclass, jlong handle) {
+  uiThread.assertCurrent();
+  session(handle)->closeSearch();
 }
 
 void selectSearchMatch(JNIEnv*, jclass, jlong handle, jboolean next) {
@@ -358,8 +392,7 @@ jint parseColor(JNIEnv* env, jclass, jstring value) {
   const std::string utf8 = utf8FromString(env, value);
   GhosttyColorRgb rgb{};
   if (ghostty_color_parse(utf8.data(), utf8.size(), &rgb) != GHOSTTY_SUCCESS) return 0;
-  return static_cast<jint>(0xFF000000u | (static_cast<uint32_t>(rgb.r) << 16) |
-                           (static_cast<uint32_t>(rgb.g) << 8) | rgb.b);
+  return toAndroidColor(rgb);
 }
 
 #define NATIVE(name, signature) \
@@ -368,7 +401,10 @@ jint parseColor(JNIEnv* env, jclass, jstring value) {
 const JNINativeMethod kMethods[] = {
     NATIVE(create,
            "(Lio/github/sagernet/libghostty/GhosttyTerminalSession;IIJLjava/lang/String;"
-           "Ljava/lang/String;IZ[B)J"),
+           "Ljava/lang/String;IZ)J"),
+    NATIVE(restore, "(Lio/github/sagernet/libghostty/GhosttyTerminalSession;[BLjava/lang/String;"
+                    "Ljava/lang/String;)J"),
+    NATIVE(feedHandle, "(J)J"),
     NATIVE(destroy, "(J)V"),
     NATIVE(feedBuffer, "(JLjava/nio/ByteBuffer;IIZ)V"),
     NATIVE(feedArray, "(J[BIIZ)V"),
@@ -384,27 +420,31 @@ const JNINativeMethod kMethods[] = {
     NATIVE(takeNotification, "(J)[Ljava/lang/String;"),
     NATIVE(exitCode, "(J)I"),
     NATIVE(setContentEventsEnabled, "(JZ)V"),
+    NATIVE(setClipboardReadPolicy, "(JI)V"),
     NATIVE(setClipboardWriteEnabled, "(JZ)V"),
     NATIVE(modeFlags, "(J)I"),
     NATIVE(cursorViewport, "(J)J"),
     NATIVE(encodeKey, "(JIIIILjava/lang/String;Z)[B"),
     NATIVE(encodeMouse, "(JIIFFI)[B"),
     NATIVE(encodeFocus, "(JZ)[B"),
-    NATIVE(resize, "(JIIII)V"),
+    NATIVE(resize, "(JIIII)[B"),
     NATIVE(scrollViewport, "(JI)V"),
     NATIVE(scrollToBottom, "(J)V"),
-    NATIVE(selectWord, "(JII)Z"),
-    NATIVE(selectLine, "(JII)Z"),
-    NATIVE(selectAll, "(J)Z"),
-    NATIVE(setSelection, "(JIIII)Z"),
+    NATIVE(selectWord, "(JIIZ)Lio/github/sagernet/libghostty/SelectionRange;"),
+    NATIVE(selectLine, "(JII)Lio/github/sagernet/libghostty/SelectionRange;"),
+    NATIVE(selectAll, "(J)Lio/github/sagernet/libghostty/SelectionRange;"),
+    NATIVE(beginSelectionDrag, "(JZ)Lio/github/sagernet/libghostty/SelectionRange;"),
+    NATIVE(beginCellSelectionDrag, "(JII)Z"),
+    NATIVE(extendSelectionDrag, "(JIII)Lio/github/sagernet/libghostty/SelectionRange;"),
+    NATIVE(endSelectionDrag, "(J)V"),
     NATIVE(clearSelection, "(J)V"),
     NATIVE(selectionText, "(J)Ljava/lang/String;"),
-    NATIVE(selectionRange, "(J)[I"),
+    NATIVE(selectionRange, "(J)Lio/github/sagernet/libghostty/SelectionRange;"),
     NATIVE(hyperlinkAt, "(JII)Ljava/lang/String;"),
     NATIVE(rowText, "(JI)Ljava/lang/String;"),
     NATIVE(screenText, "(J)Ljava/lang/String;"),
     NATIVE(transcriptText, "(J)Ljava/lang/String;"),
-    NATIVE(encodePaste, "(JLjava/lang/String;Z)[B"),
+    NATIVE(encodePaste, "(JLjava/lang/String;I)[B"),
     NATIVE(isPasteSafe, "(Ljava/lang/String;)Z"),
     NATIVE(setTheme, "(JIIIII[I)V"),
     NATIVE(setColorScheme, "(JZ)[B"),
@@ -413,6 +453,7 @@ const JNINativeMethod kMethods[] = {
     NATIVE(compressScrollback, "(J)V"),
     NATIVE(encodeSnapshot, "(J)[B"),
     NATIVE(setSearchNeedle, "(JLjava/lang/String;)V"),
+    NATIVE(closeSearch, "(J)V"),
     NATIVE(selectSearchMatch, "(JZ)V"),
     NATIVE(searchState, "(J)J"),
     NATIVE(parseColor, "(Ljava/lang/String;)I"),
@@ -420,7 +461,7 @@ const JNINativeMethod kMethods[] = {
 
 #undef NATIVE
 
-}  // namespace
+}
 
 namespace upcalls {
 
@@ -447,10 +488,9 @@ void backlogChanged(jobject owner, bool backlogged) {
   clearException(env, "onNativeBacklogChanged");
 }
 
-std::optional<std::string> clipboardRead(jobject owner, bool granted) {
+std::optional<std::string> clipboardRead(jobject owner) {
   JNIEnv* env = currentEnv();
-  ScopedLocalRef text(env, env->CallObjectMethod(owner, gCallbacks.onClipboardRead,
-                                                 static_cast<jboolean>(granted)));
+  ScopedLocalRef text(env, env->CallObjectMethod(owner, gCallbacks.onClipboardRead));
   if (clearException(env, "onNativeClipboardRead") || text.get() == nullptr) return std::nullopt;
   return utf8FromString(env, static_cast<jstring>(text.get()));
 }
@@ -461,7 +501,7 @@ bool clipboardHasText(jobject owner) {
   return !clearException(env, "onNativeClipboardHasText") && hasText != JNI_FALSE;
 }
 
-}  // namespace upcalls
+}
 
 bool registerSessionNatives(JNIEnv* env) {
   jclass holder = env->FindClass(kSessionNativeClass);
@@ -469,13 +509,18 @@ bool registerSessionNatives(JNIEnv* env) {
   if (env->RegisterNatives(holder, kMethods, sizeof(kMethods) / sizeof(kMethods[0])) != JNI_OK) {
     return false;
   }
+  jclass range = env->FindClass("io/github/sagernet/libghostty/SelectionRange");
+  if (!range) return false;
+  gCallbacks.selectionRange = static_cast<jclass>(env->NewGlobalRef(range));
+  gCallbacks.newSelectionRange = env->GetMethodID(range, "<init>", "(IIII)V");
+  if (!gCallbacks.selectionRange || !gCallbacks.newSelectionRange) return false;
   jclass sessionClass = env->FindClass(kSessionClass);
   if (sessionClass == nullptr) return false;
   gCallbacks.onUiEvents = env->GetMethodID(sessionClass, "onNativeUiEvents", "()V");
   gCallbacks.onWritePty = env->GetMethodID(sessionClass, "onNativeWritePty", "([B)V");
   gCallbacks.onBacklogChanged = env->GetMethodID(sessionClass, "onNativeBacklogChanged", "(Z)V");
   gCallbacks.onClipboardRead =
-      env->GetMethodID(sessionClass, "onNativeClipboardRead", "(Z)Ljava/lang/String;");
+      env->GetMethodID(sessionClass, "onNativeClipboardRead", "()Ljava/lang/String;");
   gCallbacks.onClipboardHasText =
       env->GetMethodID(sessionClass, "onNativeClipboardHasText", "()Z");
   return gCallbacks.onUiEvents != nullptr && gCallbacks.onWritePty != nullptr &&
@@ -483,8 +528,4 @@ bool registerSessionNatives(JNIEnv* env) {
          gCallbacks.onClipboardHasText != nullptr;
 }
 
-}  // namespace ghostty_android
-
-extern "C" void ghostty_android_session_feed(int64_t handle, const uint8_t* data, size_t len) {
-  ghostty_android::session(handle)->feed(data, len, ghostty_android::FeedKind::Output);
 }

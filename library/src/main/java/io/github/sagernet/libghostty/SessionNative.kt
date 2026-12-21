@@ -2,54 +2,10 @@ package io.github.sagernet.libghostty
 
 import java.nio.ByteBuffer
 
-// Natives registered by session_jni.cpp. Handles are NativeSession pointers.
 internal object SessionNative {
     init {
         System.loadLibrary("ghostty_android")
     }
-
-    const val MODE_ALTERNATE_SCREEN = 1 shl 0
-    const val MODE_MOUSE_TRACKING = 1 shl 1
-    const val MODE_MOUSE_ALTERNATE_SCROLL = 1 shl 2
-    const val MODE_BRACKETED_PASTE = 1 shl 3
-    const val MODE_FOCUS_EVENTS = 1 shl 4
-    const val MODE_VIEWPORT_AT_BOTTOM = 1 shl 5
-
-    const val UI_EVENT_TITLE = 1 shl 0
-    const val UI_EVENT_WORKING_DIRECTORY = 1 shl 1
-    const val UI_EVENT_BELL = 1 shl 2
-    const val UI_EVENT_PROGRESS = 1 shl 3
-    const val UI_EVENT_BACKGROUND_COLOR = 1 shl 4
-    const val UI_EVENT_CLIPBOARD_WRITE = 1 shl 5
-    const val UI_EVENT_NOTIFICATION = 1 shl 6
-    const val UI_EVENT_EXIT = 1 shl 7
-    const val UI_EVENT_SEARCH = 1 shl 8
-    const val UI_EVENT_CONTENT = 1 shl 9
-
-    // GhosttyKeyAction
-    const val KEY_ACTION_RELEASE = 0
-    const val KEY_ACTION_PRESS = 1
-    const val KEY_ACTION_REPEAT = 2
-
-    // GhosttyMouseAction
-    const val MOUSE_ACTION_PRESS = 0
-    const val MOUSE_ACTION_RELEASE = 1
-    const val MOUSE_ACTION_MOTION = 2
-
-    // GhosttyMouseButton
-    const val MOUSE_BUTTON_NONE = 0
-    const val MOUSE_BUTTON_LEFT = 1
-    const val MOUSE_BUTTON_RIGHT = 2
-    const val MOUSE_BUTTON_MIDDLE = 3
-    const val MOUSE_BUTTON_WHEEL_UP = 4
-    const val MOUSE_BUTTON_WHEEL_DOWN = 5
-
-    // GhosttyTerminalProgressState
-    const val PROGRESS_STATE_REMOVE = 0
-    const val PROGRESS_STATE_SET = 1
-    const val PROGRESS_STATE_ERROR = 2
-    const val PROGRESS_STATE_INDETERMINATE = 3
-    const val PROGRESS_STATE_PAUSE = 4
 
     // cursorViewport(): bits 0-15 column, 16-31 row, bit 32 inside the viewport, bit 33 shown (DECTCEM).
     fun cursorColumn(packed: Long): Int = (packed and 0xFFFF).toInt()
@@ -72,7 +28,6 @@ internal object SessionNative {
 
     fun progressPercent(packed: Int): Int? = ((packed ushr 8) and 0xFF).takeIf { it != 0 }?.minus(1)
 
-    // Lifecycle; main thread.
     @JvmStatic external fun create(
         owner: GhosttyTerminalSession,
         columns: Int,
@@ -82,8 +37,16 @@ internal object SessionNative {
         terminfoName: String?,
         cursorStyle: Int,
         cursorBlink: Boolean,
-        snapshot: ByteArray?,
     ): Long
+
+    @JvmStatic external fun restore(
+        owner: GhosttyTerminalSession,
+        snapshot: ByteArray,
+        reportedVersion: String,
+        terminfoName: String?,
+    ): Long
+
+    @JvmStatic external fun feedHandle(handle: Long): Long
 
     @JvmStatic external fun destroy(handle: Long)
 
@@ -118,10 +81,14 @@ internal object SessionNative {
 
     @JvmStatic external fun setContentEventsEnabled(handle: Long, enabled: Boolean)
 
+    @JvmStatic external fun setClipboardReadPolicy(handle: Long, policy: Int)
+
     @JvmStatic external fun setClipboardWriteEnabled(handle: Long, enabled: Boolean)
 
     // Lock-free reads and encoders; main thread.
-    @JvmStatic external fun modeFlags(handle: Long): Int
+    @JvmStatic private external fun modeFlags(handle: Long): Int
+
+    fun modes(handle: Long): TerminalModes = TerminalModes(modeFlags(handle))
 
     @JvmStatic external fun cursorViewport(handle: Long): Long
 
@@ -141,27 +108,31 @@ internal object SessionNative {
     @JvmStatic external fun encodeFocus(handle: Long, gained: Boolean): ByteArray?
 
     // Terminal operations; main thread.
-    @JvmStatic external fun resize(handle: Long, columns: Int, rows: Int, cellWidthPx: Int, cellHeightPx: Int)
+    @JvmStatic external fun resize(handle: Long, columns: Int, rows: Int, cellWidthPx: Int, cellHeightPx: Int): ByteArray?
 
     @JvmStatic external fun scrollViewport(handle: Long, deltaRows: Int)
 
     @JvmStatic external fun scrollToBottom(handle: Long)
 
-    @JvmStatic external fun selectWord(handle: Long, column: Int, row: Int): Boolean
+    @JvmStatic external fun selectWord(handle: Long, column: Int, row: Int, drag: Boolean): SelectionRange?
 
-    @JvmStatic external fun selectLine(handle: Long, column: Int, row: Int): Boolean
+    @JvmStatic external fun selectLine(handle: Long, column: Int, row: Int): SelectionRange?
 
-    @JvmStatic external fun selectAll(handle: Long): Boolean
+    @JvmStatic external fun selectAll(handle: Long): SelectionRange?
 
-    @JvmStatic external fun setSelection(handle: Long, anchorColumn: Int, anchorRow: Int, column: Int, row: Int): Boolean
+    @JvmStatic external fun beginSelectionDrag(handle: Long, moveStart: Boolean): SelectionRange?
+
+    @JvmStatic external fun beginCellSelectionDrag(handle: Long, column: Int, row: Int): Boolean
+
+    @JvmStatic external fun extendSelectionDrag(handle: Long, column: Int, row: Int, scrollRows: Int): SelectionRange?
+
+    @JvmStatic external fun endSelectionDrag(handle: Long)
 
     @JvmStatic external fun clearSelection(handle: Long)
 
     @JvmStatic external fun selectionText(handle: Long): String?
 
-    // [startColumn, startRow, endColumn, endRow] in viewport coordinates; rows
-    // outside 0 until rows are scrolled out. Null without a selection.
-    @JvmStatic external fun selectionRange(handle: Long): IntArray?
+    @JvmStatic external fun selectionRange(handle: Long): SelectionRange?
 
     @JvmStatic external fun hyperlinkAt(handle: Long, column: Int, row: Int): String?
 
@@ -171,11 +142,10 @@ internal object SessionNative {
 
     @JvmStatic external fun transcriptText(handle: Long): String
 
-    @JvmStatic external fun encodePaste(handle: Long, text: String, fromClipboard: Boolean): ByteArray?
+    @JvmStatic external fun encodePaste(handle: Long, text: String, source: Int): ByteArray?
 
     @JvmStatic external fun isPasteSafe(text: String): Boolean
 
-    // Colors are RGB, or -1 to keep the default; palette holds 256 entries.
     @JvmStatic external fun setTheme(
         handle: Long,
         foreground: Int,
@@ -196,8 +166,9 @@ internal object SessionNative {
 
     @JvmStatic external fun encodeSnapshot(handle: Long): ByteArray?
 
-    // Search; main thread. A null needle closes the search.
-    @JvmStatic external fun setSearchNeedle(handle: Long, needle: String?)
+    @JvmStatic external fun setSearchNeedle(handle: Long, needle: String)
+
+    @JvmStatic external fun closeSearch(handle: Long)
 
     @JvmStatic external fun selectSearchMatch(handle: Long, next: Boolean)
 
@@ -206,3 +177,15 @@ internal object SessionNative {
     // ARGB, or 0 when the value is not a color.
     @JvmStatic external fun parseColor(value: String): Int
 }
+
+@JvmInline
+internal value class TerminalModes(private val bits: Int) {
+    val isAlternateScreen: Boolean get() = bits and SessionAbi.MODE_ALTERNATE_SCREEN != 0
+    val isMouseTracking: Boolean get() = bits and SessionAbi.MODE_MOUSE_TRACKING != 0
+    val isMouseAlternateScroll: Boolean get() = bits and SessionAbi.MODE_MOUSE_ALTERNATE_SCROLL != 0
+    val isBracketedPaste: Boolean get() = bits and SessionAbi.MODE_BRACKETED_PASTE != 0
+    val isFocusEvents: Boolean get() = bits and SessionAbi.MODE_FOCUS_EVENTS != 0
+    val isViewportAtBottom: Boolean get() = bits and SessionAbi.MODE_VIEWPORT_AT_BOTTOM != 0
+}
+
+internal data class SelectionRange(val startColumn: Int, val startRow: Int, val endColumn: Int, val endRow: Int)

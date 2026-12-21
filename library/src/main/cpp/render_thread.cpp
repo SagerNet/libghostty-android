@@ -6,6 +6,7 @@
 #include <android/native_window_jni.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -23,22 +24,17 @@ namespace {
 constexpr int64_t kNsPerMs = 1'000'000;
 constexpr int64_t kNsPerSecond = 1'000'000'000;
 constexpr int64_t kBlinkIntervalNs = 600 * kNsPerMs;
-constexpr int64_t kSyncHoldTimeoutNs = 1000 * kNsPerMs;
-constexpr int64_t kPromptHoldTimeoutNs = 500 * kNsPerMs;
-constexpr int64_t kPromptInputGraceNs = 50 * kNsPerMs;
-constexpr int64_t kSettleDurationNs = 120 * kNsPerMs;
-// Frames for terminal output alone are capped at 60 per second.
-constexpr int64_t kOutputFrameIntervalNs = 14 * kNsPerMs;
+constexpr int64_t kOutputMinFrameIntervalNs = (kNsPerSecond / 60) * 85 / 100;
 constexpr int64_t kFallbackFrameIntervalNs = 16'666'667;
-// Exponential fling decay per second.
-constexpr float kFlingDecay = 2.0f;
 constexpr float kFaintAlpha = 0.5f;
-// Kitty graphics placeholder; covered by its image placement.
 constexpr uint32_t kKittyPlaceholder = 0x10EEEE;
 constexpr GhosttyColorRgb kSearchBackground{0xFF, 0xE0, 0x82};
 constexpr GhosttyColorRgb kSearchSelectedBackground{0xF2, 0xA5, 0x7E};
 constexpr GhosttyColorRgb kSearchForeground{0x00, 0x00, 0x00};
 constexpr int kTrimMemoryUiHidden = 20;
+constexpr uint64_t kScrollAnimating = 1ull << 48;
+constexpr uint64_t kScrollFlinging = 1ull << 49;
+constexpr uint64_t kScrollFlags = kScrollAnimating | kScrollFlinging;
 
 Mutex gRegistryMutex;
 std::vector<NativeRenderer*> gRenderers GUARDED_BY(gRegistryMutex);
@@ -54,21 +50,9 @@ uint64_t mix(uint64_t hash, uint64_t value) {
   return hash;
 }
 
-uint32_t pack(GhosttyColorRgb c, float alpha = 1.0f) {
-  const auto scale = [alpha](uint8_t v) {
-    return static_cast<uint32_t>(std::lround(static_cast<float>(v) * alpha));
-  };
-  const auto a = static_cast<uint32_t>(std::lround(alpha * 255.0f));
-  return scale(c.r) | (scale(c.g) << 8) | (scale(c.b) << 16) | (a << 24);
-}
-
-GhosttyColorRgb rgb(uint32_t value) {
-  return {static_cast<uint8_t>(value >> 16), static_cast<uint8_t>(value >> 8),
-          static_cast<uint8_t>(value)};
-}
-
-bool operator==(GhosttyColorRgb a, GhosttyColorRgb b) {
-  return a.r == b.r && a.g == b.g && a.b == b.b;
+uint64_t mixColor(uint64_t hash, const std::optional<GhosttyColorRgb>& color) {
+  if (!color) return mix(hash, 0);
+  return mix(hash, (uint64_t{1} << 24) | (uint64_t{color->r} << 16) | (color->g << 8) | color->b);
 }
 
 bool isLigatureOperator(uint32_t cp) {
@@ -123,7 +107,7 @@ Sprite underlineSprite(int underline) {
   }
 }
 
-}  // namespace
+}
 
 NativeRenderer* NativeRenderer::create() {
   auto* renderer = new NativeRenderer();
@@ -156,49 +140,51 @@ void NativeRenderer::destroy() {
 
 void NativeRenderer::wake() { ALooper_wake(looper_); }
 
-void NativeRenderer::setSession(NativeSession* session) {
+void NativeRenderer::setSession(std::shared_ptr<NativeSession> session) {
   if (session == uiSession_) return;
-  if (uiSession_ != nullptr) uiSession_->setFrameListener(nullptr);
+  if (uiSession_) uiSession_->setFrameSignal(nullptr);
   uiSession_ = session;
+  if (session) session->setFrameSignal(frameSignal_);
+  {
+    MutexLock lock(stateMutex_);
+    pending_.session = std::move(session);
+    pending_.scrollEvents.clear();
+    publishedScrollState_.store(0, std::memory_order_relaxed);
+    pending_.changed = true;
+  }
+  wake();
+}
+
+void NativeRenderer::setSurface(JNIEnv* env, jobject surface) {
+  UniqueNativeWindow window(surface ? ANativeWindow_fromSurface(env, surface) : nullptr);
+  if (window.get() == uiWindow_) {
+    if (window) requestFrame();
+    return;
+  }
+  const bool replacing = uiWindow_ != nullptr;
+  uiWindow_ = window.get();
   uint64_t serial;
   {
     MutexLock lock(stateMutex_);
-    pending_.session = session;
+    pending_.window = std::move(window);
     pending_.changed = true;
     serial = ++pending_.serial;
   }
   wake();
-  stateMutex_.lock();
-  while (appliedSerial_ < serial) stateChanged_.wait(stateMutex_);
-  stateMutex_.unlock();
-  if (session != nullptr) session->setFrameListener(this);
-}
-
-void NativeRenderer::setSurface(JNIEnv* env, jobject surface, int32_t widthPx, int32_t heightPx) {
-  ANativeWindow* window = surface != nullptr ? ANativeWindow_fromSurface(env, surface) : nullptr;
-  uint64_t serial;
-  {
-    MutexLock lock(stateMutex_);
-    if (pending_.window != nullptr) ANativeWindow_release(pending_.window);
-    pending_.window = window;
-    pending_.windowChanged = true;
-    pending_.surfaceWidth = widthPx;
-    pending_.surfaceHeight = heightPx;
-    pending_.changed = true;
-    serial = ++pending_.serial;
-  }
-  wake();
+  if (!replacing) return;
   stateMutex_.lock();
   while (appliedSerial_ < serial) stateChanged_.wait(stateMutex_);
   stateMutex_.unlock();
 }
 
-void NativeRenderer::setFont(JNIEnv* env, jobject rasterizer) {
-  auto font = std::make_unique<GlyphRasterizerBridge>(env, rasterizer);
+void NativeRenderer::setFont(std::unique_ptr<GlyphRasterizerBridge> font, int32_t leftPx,
+                             int32_t topPx, float pinchScale) {
   {
     MutexLock lock(stateMutex_);
     pending_.font = std::move(font);
-    pending_.pinchScale = 1.0f;
+    pending_.paddingLeft = leftPx;
+    pending_.paddingTop = topPx;
+    pending_.pinchScale = pinchScale;
     pending_.changed = true;
   }
   wake();
@@ -252,39 +238,52 @@ void NativeRenderer::setViewportShift(int32_t px) {
 }
 
 void NativeRenderer::scrollBy(float deltaPx) {
-  {
-    MutexLock lock(stateMutex_);
-    pending_.scrollEvents.push_back({ScrollEventKind::Drag, deltaPx});
-    pending_.changed = true;
-  }
-  wake();
+  submitScroll({ViewportScroller::EventKind::Drag, deltaPx});
 }
 
 void NativeRenderer::fling(float velocityPxPerSecond) {
+  submitScroll({ViewportScroller::EventKind::Fling, velocityPxPerSecond});
+}
+
+void NativeRenderer::releaseScroll() { submitScroll({ViewportScroller::EventKind::Release, 0}); }
+
+void NativeRenderer::stopScroll() { submitScroll({ViewportScroller::EventKind::Stop, 0}); }
+
+void NativeRenderer::submitScroll(ViewportScroller::Event event) {
+  using Kind = ViewportScroller::EventKind;
   {
     MutexLock lock(stateMutex_);
-    pending_.scrollEvents.push_back({ScrollEventKind::Fling, velocityPxPerSecond});
+    pending_.scrollEvents.push_back(event);
     pending_.changed = true;
+    const uint64_t previous = scrollState();
+    uint64_t state = previous & ~kScrollFlags;
+    if (event.kind != Kind::Stop) state |= kScrollAnimating;
+    if (event.kind == Kind::Fling || (event.kind == Kind::Release && (previous & kScrollFlinging))) {
+      state |= kScrollFlinging;
+    }
+    publishedScrollState_.store(state, std::memory_order_relaxed);
   }
   wake();
 }
 
-void NativeRenderer::releaseScroll() {
-  {
-    MutexLock lock(stateMutex_);
-    pending_.scrollEvents.push_back({ScrollEventKind::Release, 0});
-    pending_.changed = true;
+void NativeRenderer::publishScrollState() {
+  MutexLock lock(stateMutex_);
+  if (pending_.session) return;
+  const uint64_t previous = scrollState();
+  const auto pixels = static_cast<uint16_t>(std::floor(scroller_.offsetPx()));
+  auto generation = static_cast<uint32_t>(previous >> 16);
+  if (publishedRowOffset_ != scroller_.rowOffset() || static_cast<uint16_t>(previous) != pixels) {
+    ++generation;
+    publishedRowOffset_ = scroller_.rowOffset();
   }
-  wake();
-}
-
-void NativeRenderer::stopScroll() {
-  {
-    MutexLock lock(stateMutex_);
-    pending_.scrollEvents.push_back({ScrollEventKind::Stop, 0});
-    pending_.changed = true;
+  uint64_t state = (uint64_t{generation} << 16) | pixels;
+  if (pending_.scrollEvents.empty()) {
+    if (scroller_.animating()) state |= kScrollAnimating;
+    if (scroller_.flinging()) state |= kScrollFlinging;
+  } else {
+    state |= previous & kScrollFlags;
   }
-  wake();
+  publishedScrollState_.store(state, std::memory_order_relaxed);
 }
 
 void NativeRenderer::setPinchScale(float scale) {
@@ -311,10 +310,6 @@ void NativeRenderer::requestFrame() {
   wake();
 }
 
-void NativeRenderer::onTerminalChanged() {
-  if (!terminalChanged_.exchange(true, std::memory_order_acq_rel)) wake();
-}
-
 void NativeRenderer::trimMemory(int32_t level) {
   if (level < kTrimMemoryUiHidden) return;
   GlyphBitmapCache::shared().trim(GlyphBitmapCache::kTrimmedBytes);
@@ -329,11 +324,15 @@ void NativeRenderer::trimMemory(int32_t level) {
   }
 }
 
-// Render thread.
-
 void NativeRenderer::renderLoop() {
   renderThread_.assertCurrent();
   looper_ = ALooper_prepare(0);
+  frameSignal_ = std::make_shared<FrameSignal>(looper_);
+  {
+    MutexLock lock(stateMutex_);
+    started_ = true;
+  }
+  stateChanged_.notify_all();
   const AndroidCompat& compat = AndroidCompat::get();
   if (compat.choreographerGetInstance != nullptr &&
       (compat.choreographerPostFrameCallback64 != nullptr ||
@@ -341,11 +340,6 @@ void NativeRenderer::renderLoop() {
     choreographer_ = compat.choreographerGetInstance();
   }
   if (!initEgl()) __android_log_print(ANDROID_LOG_ERROR, kLogTag, "EGL initialization failed");
-  {
-    MutexLock lock(stateMutex_);
-    started_ = true;
-  }
-  stateChanged_.notify_all();
 
   while (!stopping_) {
     ALooper_pollOnce(pollTimeoutMs(monotonicNs()), nullptr, nullptr, nullptr);
@@ -361,13 +355,6 @@ void NativeRenderer::renderLoop() {
 
   setWindow(nullptr);
   releaseEgl();
-  // Acknowledges a pending setSession / setSurface issued alongside destroy.
-  {
-    MutexLock lock(stateMutex_);
-    if (pending_.window != nullptr) ANativeWindow_release(std::exchange(pending_.window, nullptr));
-    appliedSerial_ = pending_.serial;
-  }
-  stateChanged_.notify_all();
 }
 
 bool NativeRenderer::initEgl() {
@@ -449,30 +436,25 @@ void NativeRenderer::handleContextLost() {
   context_ = eglCreateContext(display_, config_, EGL_NO_CONTEXT, contextAttributes);
   const EGLint pbufferAttributes[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
   pbuffer_ = eglCreatePbufferSurface(display_, config_, pbufferAttributes);
-  if (window_ != nullptr) surface_ = eglCreateWindowSurface(display_, config_, window_, nullptr);
+  if (window_ != nullptr) surface_ = eglCreateWindowSurface(display_, config_, window_.get(), nullptr);
   glReady_ = context_ != EGL_NO_CONTEXT && makeCurrent() && pipeline_.init();
   needsDraw_ = true;
 }
 
-void NativeRenderer::setWindow(ANativeWindow* window) {
-  if (window != nullptr && window == window_) {
-    ANativeWindow_release(window);
-    return;
-  }
+void NativeRenderer::setWindow(UniqueNativeWindow window) {
   if (surface_ != EGL_NO_SURFACE) {
     eglMakeCurrent(display_, pbuffer_, pbuffer_, context_);
     eglDestroySurface(display_, surface_);
     surface_ = EGL_NO_SURFACE;
   }
-  if (window_ != nullptr) ANativeWindow_release(window_);
-  window_ = window;
+  window_ = std::move(window);
   appliedFrameRate_ = 0;
   hasPresented_ = false;
   if (window_ == nullptr || display_ == EGL_NO_DISPLAY) return;
   EGLint format = 0;
   eglGetConfigAttrib(display_, config_, EGL_NATIVE_VISUAL_ID, &format);
-  ANativeWindow_setBuffersGeometry(window_, 0, 0, format);
-  surface_ = eglCreateWindowSurface(display_, config_, window_, nullptr);
+  ANativeWindow_setBuffersGeometry(window_.get(), 0, 0, format);
+  surface_ = eglCreateWindowSurface(display_, config_, window_.get(), nullptr);
   if (surface_ == EGL_NO_SURFACE) {
     __android_log_print(ANDROID_LOG_ERROR, kLogTag, "eglCreateWindowSurface failed: 0x%x",
                         eglGetError());
@@ -486,17 +468,17 @@ void NativeRenderer::setFontBridge(std::unique_ptr<GlyphRasterizerBridge> font) 
   rowCache_.clear();
   ++cacheEpoch_;
   if (!glReady_) return;
-  // One rasterizer call warms up all of printable ASCII.
-  ++frame_;
-  for (const GlyphKey& key : GlyphStore::asciiKeys()) glyphs_.use(glyphs_.text(key), frame_);
-  if (JNIEnv* env = currentEnv()) glyphs_.resolve(env, *font_, frame_);
+  ++atlasEpoch_;
+  for (const GlyphKey& key : GlyphStore::asciiKeys()) glyphs_.use(glyphs_.text(key), atlasEpoch_);
+  glyphs_.resolve(currentEnv(), *font_, atlasEpoch_);
+  glyphs_.finishFrame();
 }
 
 void NativeRenderer::applyPending() {
-  std::optional<NativeSession*> session;
-  std::optional<ANativeWindow*> window;
+  std::optional<std::shared_ptr<NativeSession>> session;
+  std::optional<UniqueNativeWindow> window;
   std::unique_ptr<GlyphRasterizerBridge> font;
-  std::vector<ScrollEvent> scrollEvents;
+  std::vector<ViewportScroller::Event> scrollEvents;
   bool trimRequested = false;
   uint64_t serial;
   {
@@ -504,10 +486,8 @@ void NativeRenderer::applyPending() {
     serial = pending_.serial;
     if (!pending_.changed) return;
     pending_.changed = false;
-    if (pending_.session != session_) session = pending_.session;
-    if (std::exchange(pending_.windowChanged, false)) {
-      window = std::exchange(pending_.window, nullptr);
-    }
+    session.swap(pending_.session);
+    window.swap(pending_.window);
     font = std::move(pending_.font);
     scrollEvents.swap(pending_.scrollEvents);
     trimRequested = std::exchange(pending_.trim, false);
@@ -525,75 +505,36 @@ void NativeRenderer::applyPending() {
     stopping_ = pending_.stopping;
   }
   needsDraw_ = true;
+  if (stopping_) return;
+  if (window) {
+    setWindow(std::move(*window));
+    {
+      MutexLock lock(stateMutex_);
+      appliedSerial_ = serial;
+    }
+    stateChanged_.notify_all();
+  }
   if (session) {
-    session_ = *session;
-    sessionPrepared_ = false;
+    session_ = std::move(*session);
     hasPresented_ = false;
     rowCache_.clear();
     ++cacheEpoch_;
-    viewportEpoch_.reset();
-    cancelScrollAnimation();
-    scrollOffset_ = 0;
-    dragDelta_ = 0;
-    promptHoldStartNs_ = 0;
-    promptGraceStartNs_ = 0;
-    holdDeadlineNs_ = 0;
+    scroller_ = {};
+    publishedRowOffset_ = 0;
+    holdDeadlineNs_.reset();
     animationDueNs_.reset();
+    kittyBatch_.releaseMemory();
     if (glReady_) kitty_.release(false);
   }
-  if (window && !stopping_) {
-    // A size change on the same window keeps the window; the surface size is
-    // queried from EGL each frame.
-    setWindow(*window);
-  } else if (window && *window != nullptr) {
-    ANativeWindow_release(*window);
-  }
-  if (font && !stopping_) setFontBridge(std::move(font));
-  for (const ScrollEvent& event : scrollEvents) applyScrollEvent(event);
+  if (font) setFontBridge(std::move(font));
+  for (const auto& event : scrollEvents) scroller_.apply(event);
   if (trimRequested) trim();
-  {
-    MutexLock lock(stateMutex_);
-    appliedSerial_ = serial;
-  }
-  stateChanged_.notify_all();
-}
-
-void NativeRenderer::applyScrollEvent(const ScrollEvent& event) {
-  switch (event.kind) {
-    case ScrollEventKind::Drag:
-      settling_ = false;
-      settlePending_ = false;
-      flingVelocity_ = 0;
-      dragDelta_ += event.value;
-      break;
-    case ScrollEventKind::Fling:
-      settling_ = false;
-      settlePending_ = false;
-      flingVelocity_ = event.value;
-      flingLastNs_ = 0;
-      break;
-    case ScrollEventKind::Release:
-      if (flingVelocity_ == 0) settlePending_ = true;
-      break;
-    case ScrollEventKind::Stop:
-      cancelScrollAnimation();
-      break;
-  }
-}
-
-void NativeRenderer::cancelScrollAnimation() {
-  flingVelocity_ = 0;
-  settling_ = false;
-  settlePending_ = false;
-}
-
-bool NativeRenderer::scrollAnimating() const {
-  return flingVelocity_ != 0 || settling_ || settlePending_ || dragDelta_ != 0;
 }
 
 void NativeRenderer::trim() {
   if (window_ != nullptr || !glReady_) return;
   glyphs_.releaseTextures(false);
+  kittyBatch_.releaseMemory();
   kitty_.release(false);
 }
 
@@ -608,13 +549,13 @@ bool NativeRenderer::cursorBlinkVisible(int64_t nowNs) const {
 
 bool NativeRenderer::wantsFrame(int64_t nowNs) const {
   if (!canRender()) return false;
-  if (needsDraw_ || terminalChanged_.load(std::memory_order_relaxed) ||
-      frameRequested_.load(std::memory_order_relaxed) || scrollAnimating()) {
+  if (needsDraw_ || frameSignal_->pending() ||
+      frameRequested_.load(std::memory_order_relaxed) || scroller_.animating()) {
     return true;
   }
   if (session_ == nullptr) return false;
   if (cursorBlinks_ && cursorBlinkVisible(nowNs) != presentedBlinkVisible_) return true;
-  if (holdDeadlineNs_ != 0 && nowNs >= holdDeadlineNs_) return true;
+  if (holdDeadlineNs_ && nowNs >= *holdDeadlineNs_) return true;
   return animationDueNs_ && nowNs >= *animationDueNs_;
 }
 
@@ -626,7 +567,7 @@ int32_t NativeRenderer::pollTimeoutMs(int64_t nowNs) const {
       const int64_t elapsed = nowNs - blinkEpochNs_;
       due = std::min(due, blinkEpochNs_ + (elapsed / kBlinkIntervalNs + 1) * kBlinkIntervalNs);
     }
-    if (holdDeadlineNs_ != 0) due = std::min(due, holdDeadlineNs_);
+    if (holdDeadlineNs_) due = std::min(due, *holdDeadlineNs_);
     if (animationDueNs_) due = std::min(due, *animationDueNs_);
   }
   if (due == INT64_MAX) return -1;
@@ -658,7 +599,6 @@ void NativeRenderer::onFrameCallback64(int64_t frameTimeNanos, void* data) {
 }
 
 void NativeRenderer::onFrameCallback(long, void* data) {
-  // `long` truncates the frame time on 32-bit ABIs.
   auto* self = static_cast<NativeRenderer*>(data);
   self->renderThread_.assertCurrent();
   self->frameCallbackPending_ = false;
@@ -666,9 +606,10 @@ void NativeRenderer::onFrameCallback(long, void* data) {
 }
 
 void NativeRenderer::onVsync(int64_t frameTimeNs) {
+  applyPending();
   if (stopping_ || !wantsFrame(frameTimeNs)) return;
-  const bool fast = interacting_ || scrollAnimating() || pinchScale_ != 1.0f;
-  if (!fast && frameTimeNs - lastFrameNs_ < kOutputFrameIntervalNs) {
+  const bool fast = interacting_ || scroller_.animating() || pinchScale_ != 1.0f;
+  if (!fast && frameTimeNs - lastFrameNs_ < kOutputMinFrameIntervalNs) {
     scheduleFrame(frameTimeNs);
     return;
   }
@@ -680,176 +621,27 @@ void NativeRenderer::onVsync(int64_t frameTimeNs) {
 void NativeRenderer::updateFrameRate() {
   const AndroidCompat& compat = AndroidCompat::get();
   if (compat.windowSetFrameRate == nullptr || window_ == nullptr) return;
-  const bool fast = interacting_ || scrollAnimating() || pinchScale_ != 1.0f;
+  const bool fast = interacting_ || scroller_.animating() || pinchScale_ != 1.0f;
   // Never 0: some LTPO panels then drop to their lowest refresh rate.
   const float rate = fast ? std::max(60.0f, maxFrameRate_) : std::min(60.0f, maxFrameRate_);
   if (rate == appliedFrameRate_) return;
   appliedFrameRate_ = rate;
-  compat.windowSetFrameRate(window_, rate, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+  compat.windowSetFrameRate(window_.get(), rate, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
 }
-
-// Smooth scrolling.
-
-float NativeRenderer::takeScrollDelta(int64_t nowNs) {
-  float delta = std::exchange(dragDelta_, 0.0f);
-  const auto cellHeight = static_cast<float>(glyphs_.metrics().cellHeight);
-  if (flingVelocity_ != 0) {
-    const float dt = flingLastNs_ == 0
-                         ? 0.0f
-                         : std::clamp(static_cast<float>(nowNs - flingLastNs_) / kNsPerSecond,
-                                      0.0f, 0.05f);
-    flingLastNs_ = nowNs;
-    const float decay = std::exp(-kFlingDecay * dt);
-    delta += flingVelocity_ * (1.0f - decay) / kFlingDecay;
-    flingVelocity_ *= decay;
-    if (std::fabs(flingVelocity_) < 1.5f * cellHeight) {
-      flingVelocity_ = 0;
-      settlePending_ = true;
-    }
-  }
-  if (settling_) {
-    const float t =
-        std::min(1.0f, static_cast<float>(nowNs - settleStartNs_) / kSettleDurationNs);
-    const float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
-    const float step = (t >= 1.0f ? settleDistance_ : eased * settleDistance_) - settleApplied_;
-    settleApplied_ += step;
-    delta += step;
-    if (t >= 1.0f) settling_ = false;
-  }
-  return delta;
-}
-
-void NativeRenderer::applyScroll(FrameAccess& access, float deltaPx) {
-  GhosttyTerminal terminal = access.terminal();
-  const int32_t cellHeight = glyphs_.metrics().cellHeight;
-  GhosttyTerminalScrollbar scrollbar{};
-  GhosttyTerminalScreen screen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
-  uint16_t columns = 0, rows = 0;
-  ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &scrollbar);
-  ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
-  ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_COLS, &columns);
-  ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
-  ViewportEpoch epoch{screen, scrollbar.offset, access.viewportJumpGeneration(), columns, rows,
-                      cellHeight};
-  if (viewportEpoch_ && *viewportEpoch_ != epoch) {
-    scrollOffset_ = 0;
-    flingVelocity_ = 0;
-    settling_ = false;
-    settlePending_ = false;
-  }
-  if (cellHeight > 0 && deltaPx != 0) {
-    const float total = scrollOffset_ + deltaPx;
-    auto steps = static_cast<int64_t>(std::floor(total / static_cast<float>(cellHeight)));
-    float offset = total - static_cast<float>(steps * cellHeight);
-    if (static_cast<float>(cellHeight) - offset < 0.01f) {
-      ++steps;
-      offset = 0;
-    }
-    if (steps != 0) {
-      access.scrollViewport(static_cast<int32_t>(steps));
-      const uint64_t before = scrollbar.offset;
-      ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &scrollbar);
-      if (static_cast<int64_t>(scrollbar.offset) - static_cast<int64_t>(before) != steps) {
-        // Hit the top of the scrollback or the bottom of the screen.
-        offset = 0;
-        flingVelocity_ = 0;
-        settling_ = false;
-        settlePending_ = false;
-      }
-    }
-    scrollOffset_ = offset;
-  }
-  if (scrollbar.offset + scrollbar.len >= scrollbar.total) {
-    // Nothing below the viewport to reveal.
-    scrollOffset_ = 0;
-    if (flingVelocity_ > 0) flingVelocity_ = 0;
-    if (settling_ && settleDistance_ > 0) settling_ = false;
-  }
-  if (settlePending_ && flingVelocity_ == 0 && !settling_) {
-    settlePending_ = false;
-    if (scrollOffset_ != 0) {
-      settling_ = true;
-      settleStartNs_ = monotonicNs();
-      settleApplied_ = 0;
-      settleDistance_ = scrollOffset_ < static_cast<float>(cellHeight) / 2
-                            ? -scrollOffset_
-                            : static_cast<float>(cellHeight) - scrollOffset_;
-    }
-  }
-  epoch.offset = scrollbar.offset;
-  viewportEpoch_ = epoch;
-}
-
-// Frame holds: DEC 2026 synchronized output and the resize prompt redraw.
-bool NativeRenderer::evaluateHolds(FrameAccess& access, int64_t nowNs) {
-  bool hold = false;
-  int64_t deadline = 0;
-  const SyncHold sync = access.syncHold();
-  if (sync.active) {
-    if (nowNs - sync.startedNs >= kSyncHoldTimeoutNs) {
-      access.endSyncHold();
-    } else {
-      hold = true;
-      deadline = sync.startedNs + kSyncHoldTimeoutNs;
-    }
-  }
-  GhosttyTerminal terminal = access.terminal();
-  GhosttyTerminalPromptRedraw redraw{};
-  ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_PROMPT_REDRAW, &redraw);
-  if (redraw.state == GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_NONE) {
-    promptHoldStartNs_ = 0;
-    promptGraceStartNs_ = 0;
-  } else if (!hasPresented_) {
-    // No earlier frame to keep.
-    ghostty_terminal_prompt_redraw_end(terminal);
-  } else {
-    if (promptHoldStartNs_ == 0) {
-      promptHoldStartNs_ = nowNs;
-      promptGeneration_ = redraw.generation;
-    }
-    if (redraw.generation != promptGeneration_ ||
-        redraw.state == GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_PROMPT) {
-      promptGeneration_ = redraw.generation;
-      promptGraceStartNs_ = 0;
-    }
-    int64_t promptDeadline = promptHoldStartNs_ + kPromptHoldTimeoutNs;
-    bool done = nowNs >= promptDeadline;
-    const bool inputComplete = redraw.current_input_cells >= redraw.expected_input_cells;
-    if (redraw.state == GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_INPUT) {
-      if (promptGraceStartNs_ == 0) promptGraceStartNs_ = nowNs;
-      promptDeadline = std::min(promptDeadline, promptGraceStartNs_ + kPromptInputGraceNs);
-      done = done || inputComplete || nowNs >= promptGraceStartNs_ + kPromptInputGraceNs;
-    } else if (redraw.state == GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_INPUT_ONLY) {
-      done = done || inputComplete;
-    }
-    if (done) {
-      ghostty_terminal_prompt_redraw_end(terminal);
-      promptHoldStartNs_ = 0;
-      promptGraceStartNs_ = 0;
-    } else {
-      hold = true;
-      deadline = deadline == 0 ? promptDeadline : std::min(deadline, promptDeadline);
-    }
-  }
-  holdDeadlineNs_ = hold ? deadline : 0;
-  return hold;
-}
-
-// Frame.
 
 void NativeRenderer::renderFrame(int64_t nowNs) {
   if (!canRender()) return;
-  frameRequested_.store(false, std::memory_order_relaxed);
+  if (frameRequested_.exchange(false, std::memory_order_relaxed)) needsDraw_ = true;
   EGLint surfaceWidth = 0, surfaceHeight = 0;
   eglQuerySurface(display_, surface_, EGL_WIDTH, &surfaceWidth);
   eglQuerySurface(display_, surface_, EGL_HEIGHT, &surfaceHeight);
   if (surfaceWidth <= 0 || surfaceHeight <= 0) return;
   surfaceWidth_ = surfaceWidth;
   surfaceHeight_ = surfaceHeight;
-  ++frame_;
+  ++atlasEpoch_;
 
   if (session_ == nullptr || font_ == nullptr) {
-    terminalChanged_.store(false, std::memory_order_relaxed);
+    frameSignal_->consume();
     if (!needsDraw_) return;
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, surfaceWidth_, surfaceHeight_);
@@ -860,47 +652,33 @@ void NativeRenderer::renderFrame(int64_t nowNs) {
     return;
   }
 
-  if (terminalChanged_.exchange(false, std::memory_order_acq_rel)) blinkEpochNs_ = nowNs;
-  const float scrollDelta = takeScrollDelta(nowNs);
-  bool needPixels = false;
+  if (frameSignal_->consume()) blinkEpochNs_ = nowNs;
+  const CellMetrics& metrics = glyphs_.metrics();
+  const bool wasAnimating = animationDueNs_.has_value();
+  bool placementsChanged;
   GhosttyRenderStateDirty dirty = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
   {
-    FrameAccess access(*session_);
-    applyScroll(access, scrollDelta);
-    const bool hold = evaluateHolds(access, nowNs);
-    animationDueNs_ = kitty_.tick(access.terminal(), nowNs);
-    RenderStateAccess state(*session_);
-    GhosttyRenderState renderState = state.state();
-    if (!sessionPrepared_) {
-      const GhosttyRenderStateOverscan overscan{0, 1};
-      ghostty_render_state_set(renderState, GHOSTTY_RENDER_STATE_OPT_OVERSCAN, &overscan);
-      sessionPrepared_ = true;
-    }
-    if (!hold) access.updateRenderState(state);
-    highlights_.clear();
-    access.collectSearchHighlights(highlights_);
-    const SelectionColors selection = access.selectionColors();
-    access.release();
-    state.finishUpdate();
-
+    CapturedFrame frame(*session_, *frameSignal_, nowNs, hasPresented_, metrics.cellHeight,
+                        scroller_, highlights_);
+    GhosttyRenderState renderState = frame.renderState();
+    if (!renderState) return;
+    holdDeadlineNs_ = frame.holdDeadlineNs();
+    animationDueNs_ = frame.animationDueNs();
+    const SelectionColors& selection = frame.selectionColors();
     ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty);
     ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_COLS, &columns_);
     ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_ROWS, &rows_);
     GhosttyRenderStateOverscan captured{};
     ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_OVERSCAN, &captured);
-    if (captured.below == 0) scrollOffset_ = 0;
+    if (captured.below == 0) scroller_.clearOffset();
 
     GhosttyRenderStateColors colors = GHOSTTY_INIT_SIZED(GhosttyRenderStateColors);
     ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors);
-    uint64_t colorsHash = mix(0, (uint64_t{colors.background.r} << 16) |
-                                     (colors.background.g << 8) | colors.background.b);
-    colorsHash = mix(colorsHash, (uint64_t{colors.foreground.r} << 16) |
-                                     (colors.foreground.g << 8) | colors.foreground.b);
-    for (const GhosttyColorRgb& c : colors.palette) {
-      colorsHash = mix(colorsHash, (uint64_t{c.r} << 16) | (c.g << 8) | c.b);
-    }
-    colorsHash = mix(colorsHash, selection.background.value_or(0x1000000));
-    colorsHash = mix(colorsHash, selection.foreground.value_or(0x1000000));
+    uint64_t colorsHash = mixColor(0, colors.background);
+    colorsHash = mixColor(colorsHash, colors.foreground);
+    for (const GhosttyColorRgb& c : colors.palette) colorsHash = mixColor(colorsHash, c);
+    colorsHash = mixColor(colorsHash, selection.background);
+    colorsHash = mixColor(colorsHash, selection.foreground);
     if (colorsHash != colorsHash_) {
       colorsHash_ = colorsHash;
       ++cacheEpoch_;
@@ -922,11 +700,10 @@ void NativeRenderer::renderFrame(int64_t nowNs) {
     cursor_.visible = cursor.visible;
     cursor_.blinking = cursor.blinking;
     cursor_.style = cursor.visual_style;
-    cursor_.color = pack(colors.cursor_has_value ? colors.cursor : colors.foreground);
-    cursor_.textColor = pack(colors.background);
+    cursor_.color = PremulRgba8::from(colors.cursor_has_value ? colors.cursor : colors.foreground);
+    cursor_.textColor = PremulRgba8::from(colors.background);
 
     buildRows(renderState, dirty);
-    ghostty_render_state_clean(renderState);
     if (cursor_.present && cursor_.span == 1) {
       for (const FrameRow& frameRow : frameRows_) {
         if (frameRow.viewportY != cursor_.row) continue;
@@ -935,30 +712,20 @@ void NativeRenderer::renderFrame(int64_t nowNs) {
         }
       }
     }
-    needPixels = kitty_.collect(renderState, glyphs_.metrics().cellWidth,
-                                glyphs_.metrics().cellHeight);
+    placementsChanged = kitty_.syncPlacements(renderState, metrics.cellWidth, metrics.cellHeight,
+                                               kittyRequests_);
+    ghostty_render_state_clean(renderState);
   }
-  if (needPixels) {
-    FrameAccess access(*session_);
-    kitty_.readPixels(access.terminal());
+  if (placementsChanged || (wasAnimating && !animationDueNs_)) {
+    session_->copyKittyImages(kittyRequests_, kittyBatch_);
+    kitty_.upload(kittyBatch_, animationDueNs_.has_value());
   }
-  publishedScrollOffset_.store(std::floor(scrollOffset_), std::memory_order_relaxed);
-  kitty_.upload();
+  publishScrollState();
   updateFrameRate();
 
   cursorBlinks_ = cursor_.present && cursor_.visible && cursor_.blinking && focused_ &&
                   !cursor_.passwordInput && preedit_.empty();
   const bool blinkVisible = cursorBlinkVisible(nowNs);
-  uint64_t imagesHash = 0;
-  for (const auto* list : {&kitty_.belowBackground(), &kitty_.belowText(), &kitty_.aboveText()}) {
-    imagesHash = mix(imagesHash, list->size());
-    for (const ImageQuad& quad : *list) {
-      imagesHash = mix(imagesHash, quad.texture);
-      imagesHash = mix(imagesHash, static_cast<uint64_t>(quad.x * 64) ^
-                                       (static_cast<uint64_t>(quad.y * 64) << 32));
-    }
-  }
-  const CellMetrics& metrics = glyphs_.metrics();
   FrameGeometry geometry{
       surfaceWidth_,
       surfaceHeight_,
@@ -968,17 +735,22 @@ void NativeRenderer::renderFrame(int64_t nowNs) {
       metrics.cellHeight,
       columns_,
       rows_,
-      static_cast<int32_t>(std::floor(scrollOffset_)),
+      static_cast<int32_t>(std::floor(scroller_.offsetPx())),
       pinchScale_,
-      pack(colors_.background),
+      PremulRgba8::from(colors_.background),
   };
   const FrameKey key{geometry.surfaceWidth, geometry.surfaceHeight, geometry.originX,
                      geometry.originY,      geometry.scrollOffsetPx, geometry.scale,
-                     overlayHash(blinkVisible), imagesHash};
+                     overlayHash(blinkVisible), kitty_.revision()};
   if (!needsDraw_ && dirty == GHOSTTY_RENDER_STATE_DIRTY_FALSE && presentedKey_ == key) return;
 
   assemble(blinkVisible);
-  pipeline_.draw(geometry, batches_, kitty_, glyphs_.coverage(), glyphs_.color());
+  if (pipeline_.beginFrame(geometry, backgrounds_, kitty_)) {
+    drawGlyphs(geometry, AtlasFormat::Coverage, coverageDraws_);
+    drawGlyphs(geometry, AtlasFormat::Color, colorDraws_);
+    pipeline_.endFrame(geometry, kitty_);
+  }
+  glyphs_.finishFrame();
   if (eglSwapBuffers(display_, surface_)) {
     needsDraw_ = false;
     hasPresented_ = true;
@@ -997,13 +769,12 @@ uint64_t NativeRenderer::overlayHash(bool blinkVisible) const {
   hash = mix(hash, (uint64_t{cursor_.visible} << 4) | (uint64_t{cursor_.passwordInput} << 3) |
                        (uint64_t{focused_} << 2) | (uint64_t{blinkVisible} << 1));
   hash = mix(hash, static_cast<uint64_t>(cursor_.style));
-  hash = mix(hash, (uint64_t{cursor_.color} << 32) | cursor_.textColor);
+  hash = mix(hash, (uint64_t{std::bit_cast<uint32_t>(cursor_.color)} << 32) |
+                       std::bit_cast<uint32_t>(cursor_.textColor));
   hash = mix(hash, std::hash<std::string>{}(preedit_));
   hash = mix(hash, static_cast<uint64_t>(preeditCursor_));
   return hash;
 }
-
-// Rows.
 
 void NativeRenderer::buildRows(GhosttyRenderState state, GhosttyRenderStateDirty dirty) {
   ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &rowIterator_);
@@ -1056,15 +827,11 @@ void NativeRenderer::buildRows(GhosttyRenderState state, GhosttyRenderStateDirty
           reuse = !rowDirty;
           break;
         default:
-          // Every row is reported dirty after the viewport moves; identical
-          // raw cells of the same row are the same content unless a grapheme
-          // cluster changed in place.
           reuse = cached->second.reusableByHash && cached->second.contentHash == contentHash;
           break;
       }
     }
     CachedRow& row = nextRowCache_[id];
-    // A rebuilt row keeps the old row's vector capacity.
     if (cached != rowCache_.end()) row = std::move(cached->second);
     if (!reuse) {
       buildRow(row, viewportY, selection);
@@ -1086,7 +853,6 @@ void NativeRenderer::buildRow(CachedRow& row, int32_t viewportY,
   row.decorations.clear();
   ghostty_render_state_row_get(rowIterator_, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &rowCells_);
 
-  // Ligature candidates: ASCII operator glyphs, with their code point.
   struct Candidate {
     size_t glyph;
     uint32_t codepoint;
@@ -1143,12 +909,12 @@ void NativeRenderer::buildRow(CachedRow& row, int32_t viewportY,
     }
     if (selection && x >= selection->first && x <= selection->second) {
       const GhosttyColorRgb oldBg = bg.value_or(defaultBg);
-      bg = selectionColors_.background ? rgb(*selectionColors_.background) : fg;
-      fg = selectionColors_.foreground ? rgb(*selectionColors_.foreground) : oldBg;
+      bg = selectionColors_.background.value_or(fg);
+      fg = selectionColors_.foreground.value_or(oldBg);
     }
 
     if (bg && !(*bg == defaultBg)) {
-      const uint32_t packed = pack(*bg);
+      const PremulRgba8 packed = PremulRgba8::from(*bg);
       if (!row.backgrounds.empty() && row.backgrounds.back().color == packed &&
           row.backgrounds.back().col + row.backgrounds.back().span == x) {
         ++row.backgrounds.back().span;
@@ -1158,7 +924,7 @@ void NativeRenderer::buildRow(CachedRow& row, int32_t viewportY,
     }
 
     const float alpha = (style.flags & GHOSTTY_STYLE_FLAG_FAINT) ? kFaintAlpha : 1.0f;
-    const uint32_t fgColor = pack(fg, alpha);
+    const PremulRgba8 fgColor = PremulRgba8::from(fg, alpha);
     const bool drawsText = codepoint != 0 && codepoint != ' ' &&
                            !(style.flags & GHOSTTY_STYLE_FLAG_INVISIBLE) &&
                            codepoint != kKittyPlaceholder && wide != GHOSTTY_CELL_WIDE_SPACER_TAIL &&
@@ -1203,7 +969,7 @@ void NativeRenderer::buildRow(CachedRow& row, int32_t viewportY,
       }
       row.decorations.push_back({static_cast<int16_t>(x), 1, 0,
                                  glyphs_.sprite(underlineSprite(underlineStyle), 1), 0,
-                                 pack(underline, alpha)});
+                                 PremulRgba8::from(underline, alpha)});
     }
     if (style.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) {
       row.decorations.push_back(
@@ -1215,8 +981,6 @@ void NativeRenderer::buildRow(CachedRow& row, int32_t viewportY,
     }
   }
 
-  // Runs of 2 to 4 adjacent same-style operators become ligature candidates;
-  // their single glyphs stay as the fallback.
   std::vector<CachedGlyph> merged;
   size_t next = 0;
   for (size_t i = 0; i < candidates.size();) {
@@ -1249,8 +1013,6 @@ void NativeRenderer::buildRow(CachedRow& row, int32_t viewportY,
     row.glyphs.swap(merged);
   }
 }
-
-// Assembly.
 
 void NativeRenderer::layoutPreedit() {
   preeditCells_.clear();
@@ -1303,77 +1065,74 @@ bool NativeRenderer::hiddenByPreedit(int32_t col, int32_t row) const {
 void NativeRenderer::markGlyphs() {
   for (const FrameRow& frameRow : frameRows_) {
     const CachedRow& row = *frameRow.row;
+    for (const CachedGlyph& glyph : row.glyphs) glyphs_.use(glyph.glyph, atlasEpoch_);
+    for (const CachedGlyph& decoration : row.decorations) glyphs_.use(decoration.glyph, atlasEpoch_);
+  }
+  for (const PreeditCell& cell : preeditCells_) glyphs_.use(cell.glyph, atlasEpoch_);
+  if (!preeditCells_.empty()) glyphs_.use(glyphs_.sprite(Sprite::UnderlineSingle, 1), atlasEpoch_);
+  if (glyphs_.hasMissing()) glyphs_.resolve(currentEnv(), *font_, atlasEpoch_);
+
+  for (const FrameRow& frameRow : frameRows_) {
+    const CachedRow& row = *frameRow.row;
+    if (row.fallbacks.empty()) continue;
     for (const CachedGlyph& glyph : row.glyphs) {
-      glyphs_.use(glyph.glyph, frame_);
       if (glyph.ligature == 0) continue;
       const GlyphState state = glyphs_.entry(glyph.glyph).state;
       if (state != GlyphState::Empty && state != GlyphState::Failed) continue;
       for (uint8_t k = 0; k < glyph.ligature; ++k) {
-        glyphs_.use(row.fallbacks[glyph.fallback + k].glyph, frame_);
+        glyphs_.use(row.fallbacks[glyph.fallback + k].glyph, atlasEpoch_);
       }
     }
-    for (const CachedGlyph& decoration : row.decorations) glyphs_.use(decoration.glyph, frame_);
   }
-  for (const PreeditCell& cell : preeditCells_) glyphs_.use(cell.glyph, frame_);
-  if (!preeditCells_.empty()) glyphs_.use(glyphs_.sprite(Sprite::UnderlineSingle, 1), frame_);
+  if (glyphs_.hasMissing()) glyphs_.resolve(currentEnv(), *font_, atlasEpoch_);
 }
 
 void NativeRenderer::assemble(bool blinkVisible) {
-  batches_.clear();
+  backgrounds_.clear();
+  coverageDraws_.clear();
+  colorDraws_.clear();
   layoutPreedit();
   const CursorDraw cursor = cursorDraw(blinkVisible);
   const uint32_t cursorSprite =
       cursor.sprite ? glyphs_.sprite(*cursor.sprite, cursor_.span) : UINT32_MAX;
   const uint32_t caretSprite = glyphs_.sprite(Sprite::CursorBar, 1);
-  if (cursorSprite != UINT32_MAX) glyphs_.use(cursorSprite, frame_);
-  if (preeditCaret_) glyphs_.use(caretSprite, frame_);
+  if (cursorSprite != UINT32_MAX) glyphs_.use(cursorSprite, atlasEpoch_);
+  if (preeditCaret_) glyphs_.use(caretSprite, atlasEpoch_);
   markGlyphs();
-  if (glyphs_.hasMissing()) {
-    if (JNIEnv* env = currentEnv()) {
-      glyphs_.resolve(env, *font_, frame_);
-      // Ligatures found empty now need their per-column glyphs.
-      markGlyphs();
-      if (glyphs_.hasMissing()) glyphs_.resolve(env, *font_, frame_);
-    }
-  }
 
   for (const FrameRow& frameRow : frameRows_) {
     for (const CachedBackground& bg : frameRow.row->backgrounds) {
-      batches_.backgrounds.push_back(
+      backgrounds_.push_back(
           {bg.col, static_cast<int16_t>(frameRow.viewportY), bg.span, 0, bg.color});
     }
   }
   blockCursor_ = cursor.block;
   if (cursor.block) {
-    batches_.backgrounds.push_back({static_cast<int16_t>(cursor_.col),
+    backgrounds_.push_back({static_cast<int16_t>(cursor_.col),
                                     static_cast<int16_t>(cursor_.row), cursor_.span, 0,
                                     cursor_.color});
   }
   for (const FrameRow& frameRow : frameRows_) emitRow(*frameRow.row, frameRow.viewportY);
   if (cursorSprite != UINT32_MAX) {
-    emitGlyph({static_cast<int16_t>(cursor_.col), cursor_.span, 0, cursorSprite, 0, cursor_.color},
-              cursor_.row, cursor_.color);
+    queueGlyph(cursorSprite, cursor_.col, cursor_.row, cursor_.color);
   }
 
   if (preeditCells_.empty()) return;
-  const uint32_t bg = pack(colors_.background);
-  const uint32_t fg = pack(colors_.foreground);
+  const PremulRgba8 bg = PremulRgba8::from(colors_.background);
+  const PremulRgba8 fg = PremulRgba8::from(colors_.foreground);
   const uint32_t underline = glyphs_.sprite(Sprite::UnderlineSingle, 1);
   for (const PreeditCell& cell : preeditCells_) {
-    batches_.backgrounds.push_back({cell.col, cell.row, cell.width, 0, bg});
-    emitGlyph({cell.col, cell.width, 0, cell.glyph, 0, fg}, cell.row, fg);
+    backgrounds_.push_back({cell.col, cell.row, cell.width, 0, bg});
+    queueGlyph(cell.glyph, cell.col, cell.row, fg);
     for (int16_t k = 0; k < cell.width; ++k) {
-      emitGlyph({static_cast<int16_t>(cell.col + k), 1, 0, underline, 0, fg}, cell.row, fg);
+      queueGlyph(underline, cell.col + k, cell.row, fg);
     }
   }
   if (preeditCaret_) {
-    emitGlyph({preeditCaret_->first, 1, 0, caretSprite, 0, cursor_.color}, preeditCaret_->second,
-              cursor_.color);
+    queueGlyph(caretSprite, preeditCaret_->first, preeditCaret_->second, cursor_.color);
   }
 }
 
-// Mirrors the priority of ghostty's renderer/cursor.zig; the preedit draws its
-// own caret instead.
 NativeRenderer::CursorDraw NativeRenderer::cursorDraw(bool blinkVisible) const {
   if (!cursor_.present || !preedit_.empty()) return {};
   if (cursor_.passwordInput) return {false, Sprite::CursorLock};
@@ -1396,66 +1155,73 @@ void NativeRenderer::emitRow(const CachedRow& row, int32_t viewportY) {
   const bool blockCursorRow = blockCursor_ && cursor_.row == viewportY;
   const int32_t blockStart = cursor_.col;
   const int32_t blockEnd = cursor_.col + cursor_.span;
-  const uint32_t blockTextColor = cursor_.textColor;
-  const auto colorAt = [=](int32_t col, uint32_t color) {
+  const PremulRgba8 blockTextColor = cursor_.textColor;
+  const auto colorAt = [=](int32_t col, PremulRgba8 color) {
     return blockCursorRow && col >= blockStart && col < blockEnd ? blockTextColor : color;
   };
   for (const CachedGlyph& glyph : row.glyphs) {
     if (glyph.ligature == 0) {
       if (hiddenByPreedit(glyph.col, viewportY)) continue;
-      emitGlyph(glyph, viewportY, colorAt(glyph.col, glyph.color));
+      queueGlyph(glyph.glyph, glyph.col, viewportY, colorAt(glyph.col, glyph.color));
       continue;
     }
-    const GlyphEntry& entry = glyphs_.entry(glyph.glyph);
-    const int32_t cellWidth = glyphs_.metrics().cellWidth;
+    const GlyphState state = glyphs_.entry(glyph.glyph).state;
     for (uint8_t k = 0; k < glyph.ligature; ++k) {
       const CachedGlyph& single = row.fallbacks[glyph.fallback + k];
       if (hiddenByPreedit(single.col, viewportY)) continue;
-      const uint32_t color = colorAt(single.col, single.color);
-      if (entry.state != GlyphState::Resident) {
-        emitGlyph(single, viewportY, color);
-        continue;
+      const PremulRgba8 color = colorAt(single.col, single.color);
+      if (state == GlyphState::Empty || state == GlyphState::Failed) {
+        queueGlyph(single.glyph, single.col, viewportY, color);
+      } else {
+        queueGlyph(glyph.glyph, single.col, viewportY, color, k, glyph.ligature);
       }
-      // Column k shows its slice of the run; the outer slices keep the ink
-      // that overhangs the run.
-      const int32_t cellLeft = k * cellWidth;
-      const int32_t cellRight = cellLeft + cellWidth;
-      const int32_t left = k == 0 ? entry.left : std::max<int32_t>(cellLeft, entry.left);
-      const int32_t right = k + 1 == glyph.ligature
-                                ? entry.left + entry.region.width
-                                : std::min<int32_t>(cellRight, entry.left + entry.region.width);
-      if (right <= left) continue;
-      emitInstance(entry, single.col, viewportY, left - cellLeft, left - entry.left, right - left,
-                   color);
     }
   }
   for (const CachedGlyph& decoration : row.decorations) {
     if (hiddenByPreedit(decoration.col, viewportY)) continue;
-    emitGlyph(decoration, viewportY, colorAt(decoration.col, decoration.color));
+    queueGlyph(decoration.glyph, decoration.col, viewportY, colorAt(decoration.col, decoration.color));
   }
 }
 
-void NativeRenderer::emitGlyph(const CachedGlyph& glyph, int32_t viewportY, uint32_t color) {
-  const GlyphEntry& entry = glyphs_.entry(glyph.glyph);
-  if (entry.state != GlyphState::Resident) return;
-  emitInstance(entry, glyph.col, viewportY, entry.left, 0, entry.region.width, color);
+void NativeRenderer::queueGlyph(uint32_t index, int16_t col, int16_t row, PremulRgba8 color,
+                                uint8_t slice, uint8_t slices) {
+  const GlyphEntry& entry = glyphs_.entry(index);
+  if (entry.state == GlyphState::Empty || entry.state == GlyphState::Failed) return;
+  auto& draws = entry.color ? colorDraws_ : coverageDraws_;
+  draws.push_back({index, col, row, color, slice, slices});
 }
 
-void NativeRenderer::emitInstance(const GlyphEntry& entry, int32_t col, int32_t row,
-                                  int32_t offsetX, int32_t atlasOffsetX, int32_t width,
-                                  uint32_t color) {
-  GlyphInstance instance{static_cast<int16_t>(col),
-                         static_cast<int16_t>(row),
-                         static_cast<int16_t>(offsetX),
-                         entry.top,
-                         static_cast<uint16_t>(entry.region.x + atlasOffsetX),
-                         entry.region.y,
-                         static_cast<uint16_t>(width),
-                         entry.region.height,
-                         entry.region.layer,
-                         0,
-                         color};
-  (entry.color ? batches_.colorGlyphs : batches_.coverageGlyphs).push_back(instance);
+void NativeRenderer::drawGlyphs(const FrameGeometry& geometry, AtlasFormat format,
+                                std::span<const GlyphDraw> draws) {
+  const GlyphAtlas& atlas = format == AtlasFormat::Color ? glyphs_.color() : glyphs_.coverage();
+  glyphBatch_.clear();
+  for (const GlyphDraw& draw : draws) {
+    const GlyphEntry& entry = glyphs_.entry(draw.index);
+    if (entry.state == GlyphState::Missing) {
+      glyphs_.use(draw.index, atlasEpoch_);
+      glyphs_.resolve(currentEnv(), *font_, atlasEpoch_);
+      if (entry.state == GlyphState::Missing) {
+        pipeline_.drawGlyphBatch(geometry, format, atlas, glyphBatch_);
+        glyphBatch_.clear();
+        ++atlasEpoch_;
+        glyphs_.use(draw.index, atlasEpoch_);
+        glyphs_.resolve(currentEnv(), *font_, atlasEpoch_);
+      }
+    }
+    if (entry.state != GlyphState::Resident) continue;
+    glyphs_.use(draw.index, atlasEpoch_);
+    const int32_t cellLeft = draw.slice * geometry.cellWidth;
+    const int32_t left = draw.slice == 0 ? entry.left : std::max<int32_t>(cellLeft, entry.left);
+    const int32_t end = entry.left + entry.region.width;
+    const int32_t right = draw.slice + 1 == draw.slices
+                              ? end : std::min(cellLeft + geometry.cellWidth, end);
+    if (right <= left) continue;
+    glyphBatch_.push_back({draw.col, draw.row, static_cast<int16_t>(left - cellLeft), entry.top,
+                           static_cast<uint16_t>(entry.region.x + left - entry.left), entry.region.y,
+                           static_cast<uint16_t>(right - left), entry.region.height,
+                           entry.region.layer, 0, draw.color});
+  }
+  pipeline_.drawGlyphBatch(geometry, format, atlas, glyphBatch_);
 }
 
-}  // namespace ghostty_android
+}

@@ -3,7 +3,6 @@
 #include <android/bitmap.h>
 
 #include <algorithm>
-#include <bit>
 #include <cstring>
 #include <string_view>
 
@@ -15,36 +14,6 @@ namespace {
 
 constexpr const char* kGlyphRasterizerClass = "io/github/sagernet/libghostty/GlyphRasterizer";
 
-// Mirrors the KEY_* layout of GlyphRasterizer.onNativeRasterize.
-enum KeyField : size_t {
-  kKeyStart,
-  kKeyEnd,
-  kKeyStyle,
-  kKeyCellSpan,
-  kKeyX,
-  kKeyY,
-  kKeyWidth,
-  kKeyHeight,
-  kKeyLeft,
-  kKeyTop,
-  kKeyStride,
-};
-
-// Mirrors GlyphRasterizer.onNativeMetrics.
-enum MetricsField : size_t {
-  kMetricsFontKey,
-  kMetricsCellWidth,
-  kMetricsCellHeight,
-  kMetricsBaseline,
-  kMetricsUnderlinePosition,
-  kMetricsUnderlineThickness,
-  kMetricsStrikethroughPosition,
-  kMetricsStrikethroughThickness,
-  kMetricsCapHeight,
-  kMetricsCount,
-};
-
-jmethodID gMetrics;
 jmethodID gNewWorker;
 jmethodID gRasterize;
 
@@ -98,21 +67,9 @@ void appendUtf16(std::u16string& out, std::string_view utf8) {
   }
 }
 
-// `slot` is the top-left of the scratch region a key was drawn into. A
-// ligature's run is compared with its characters drawn one by one to the
-// right of it.
-std::shared_ptr<const GlyphBitmap> crop(const uint8_t* slot, uint32_t stride, const jint* fields) {
-  const int32_t width = fields[kKeyWidth];
-  const int32_t height = fields[kKeyHeight];
+std::shared_ptr<const GlyphBitmap> crop(const uint8_t* slot, uint32_t stride, int32_t width,
+                                         int32_t height, int32_t left, int32_t top) {
   auto bitmap = std::make_shared<GlyphBitmap>();
-  if (fields[kKeyStyle] & kGlyphLigature) {
-    bool joined = false;
-    for (int32_t y = 0; y < height && !joined; ++y) {
-      const uint8_t* row = slot + static_cast<size_t>(y) * stride;
-      joined = std::memcmp(row, row + static_cast<size_t>(width) * 4, static_cast<size_t>(width) * 4) != 0;
-    }
-    if (!joined) return bitmap;
-  }
   int32_t minX = width, minY = height, maxX = -1, maxY = -1;
   bool color = false;
   for (int32_t y = 0; y < height; ++y) {
@@ -131,8 +88,8 @@ std::shared_ptr<const GlyphBitmap> crop(const uint8_t* slot, uint32_t stride, co
   if (maxX < 0) return bitmap;
   bitmap->width = maxX - minX + 1;
   bitmap->height = maxY - minY + 1;
-  bitmap->left = fields[kKeyLeft] + minX;
-  bitmap->top = fields[kKeyTop] + minY;
+  bitmap->left = left + minX;
+  bitmap->top = top + minY;
   bitmap->color = color;
   const size_t bpp = color ? 4 : 1;
   bitmap->pixels.resize(static_cast<size_t>(bitmap->width) * bitmap->height * bpp);
@@ -156,7 +113,7 @@ size_t GlyphKeyHash::operator()(const GlyphKey& key) const {
 }
 
 size_t GlyphBitmapCache::KeyHash::operator()(const Key& key) const {
-  return GlyphKeyHash{}(key.glyph) * 31 + std::hash<int64_t>{}(key.fontKey);
+  return GlyphKeyHash{}(key.glyph) * 31 + std::hash<int32_t>{}(key.fontKey);
 }
 
 GlyphBitmapCache& GlyphBitmapCache::shared() {
@@ -164,7 +121,7 @@ GlyphBitmapCache& GlyphBitmapCache::shared() {
   return *cache;
 }
 
-std::shared_ptr<const GlyphBitmap> GlyphBitmapCache::find(int64_t fontKey, const GlyphKey& key) {
+std::shared_ptr<const GlyphBitmap> GlyphBitmapCache::find(int32_t fontKey, const GlyphKey& key) {
   MutexLock lock(mutex_);
   auto it = index_.find(Key{fontKey, key});
   if (it == index_.end()) return nullptr;
@@ -172,7 +129,7 @@ std::shared_ptr<const GlyphBitmap> GlyphBitmapCache::find(int64_t fontKey, const
   return it->second->bitmap;
 }
 
-void GlyphBitmapCache::insert(int64_t fontKey, const GlyphKey& key,
+void GlyphBitmapCache::insert(int32_t fontKey, const GlyphKey& key,
                               std::shared_ptr<const GlyphBitmap> bitmap) {
   const size_t bytes = sizeof(Entry) + key.text.size() + bitmap->pixels.size();
   MutexLock lock(mutex_);
@@ -202,25 +159,9 @@ void GlyphBitmapCache::evict(size_t maxBytes) {
   }
 }
 
-GlyphRasterizerBridge::GlyphRasterizerBridge(JNIEnv* env, jobject rasterizer)
-    : rasterizer_(env->NewGlobalRef(rasterizer)) {
-  ScopedLocalRef metrics(env, env->CallObjectMethod(rasterizer, gMetrics));
-  jint values[kMetricsCount];
-  env->GetIntArrayRegion(static_cast<jintArray>(metrics.get()), 0, kMetricsCount, values);
-  fontKey_ = values[kMetricsFontKey];
-  metrics_.cellWidth = values[kMetricsCellWidth];
-  metrics_.cellHeight = values[kMetricsCellHeight];
-  metrics_.baseline = values[kMetricsBaseline];
-  metrics_.underlinePosition = values[kMetricsUnderlinePosition];
-  metrics_.underlineThickness = values[kMetricsUnderlineThickness];
-  metrics_.strikethroughPosition = values[kMetricsStrikethroughPosition];
-  metrics_.strikethroughThickness = values[kMetricsStrikethroughThickness];
-  metrics_.overlinePosition = 0;
-  metrics_.overlineThickness = metrics_.underlineThickness;
-  metrics_.boxThickness = metrics_.underlineThickness;
-  metrics_.cursorThickness = 1;
-  metrics_.cursorHeight = metrics_.cellHeight;
-  metrics_.capHeight = std::bit_cast<float>(values[kMetricsCapHeight]);
+GlyphRasterizerBridge::GlyphRasterizerBridge(JNIEnv* env, jobject rasterizer, int32_t fontKey,
+                                               const CellMetrics& metrics)
+    : rasterizer_(env->NewGlobalRef(rasterizer)), fontKey_(fontKey), metrics_(metrics) {
   ScopedLocalRef worker(env, env->CallObjectMethod(rasterizer, gNewWorker));
   worker_ = env->NewGlobalRef(worker.get());
 }
@@ -229,98 +170,111 @@ GlyphRasterizerBridge::~GlyphRasterizerBridge() {
   JNIEnv* env = currentEnv();
   env->DeleteGlobalRef(rasterizer_);
   env->DeleteGlobalRef(worker_);
-  if (textArray_ != nullptr) env->DeleteGlobalRef(textArray_);
-  if (fieldArray_ != nullptr) env->DeleteGlobalRef(fieldArray_);
+  env->DeleteGlobalRef(textArray_);
+  env->DeleteGlobalRef(endsArray_);
+  env->DeleteGlobalRef(stylesArray_);
+  env->DeleteGlobalRef(spansArray_);
 }
 
 void GlyphRasterizerBridge::rasterize(JNIEnv* env, std::span<const GlyphKey> keys,
                                       std::vector<std::shared_ptr<const GlyphBitmap>>& out) {
   GlyphBitmapCache& cache = GlyphBitmapCache::shared();
-  out.assign(keys.size(), nullptr);
+  out.resize(keys.size());
   misses_.clear();
   text_.clear();
-  fields_.clear();
+  ends_.clear();
+  styles_.clear();
+  spans_.clear();
   for (size_t i = 0; i < keys.size(); ++i) {
     out[i] = cache.find(fontKey_, keys[i]);
-    if (out[i] != nullptr) continue;
+    if (out[i]) continue;
     misses_.push_back(i);
-    const auto start = static_cast<jint>(text_.size());
     appendUtf16(text_, keys[i].text);
-    fields_.insert(fields_.end(), {start, static_cast<jint>(text_.size()), keys[i].style,
-                                   keys[i].cellSpan, 0, 0, 0, 0, 0, 0});
+    ends_.push_back(static_cast<jint>(text_.size()));
+    styles_.push_back(static_cast<jbyte>(keys[i].style));
+    spans_.push_back(static_cast<jbyte>(keys[i].cellSpan));
   }
-  if (misses_.empty()) return;
+  if (misses_.empty() || !env) return;
 
   const auto textLength = static_cast<jsize>(text_.size());
-  if (textArray_ == nullptr || env->GetArrayLength(textArray_) < textLength) {
-    if (textArray_ != nullptr) env->DeleteGlobalRef(textArray_);
+  if (!textArray_ || env->GetArrayLength(textArray_) < textLength) {
+    env->DeleteGlobalRef(textArray_);
     ScopedLocalRef array(env, env->NewCharArray(std::max<jsize>(textLength * 2, 1024)));
     textArray_ = static_cast<jcharArray>(env->NewGlobalRef(array.get()));
   }
-  const auto fieldCount = static_cast<jsize>(fields_.size());
-  if (fieldArray_ == nullptr || env->GetArrayLength(fieldArray_) < fieldCount) {
-    if (fieldArray_ != nullptr) env->DeleteGlobalRef(fieldArray_);
-    ScopedLocalRef array(env, env->NewIntArray(std::max<jsize>(fieldCount * 2, 1024)));
-    fieldArray_ = static_cast<jintArray>(env->NewGlobalRef(array.get()));
+  const auto count = static_cast<jsize>(misses_.size());
+  if (!endsArray_ || env->GetArrayLength(endsArray_) < count) {
+    env->DeleteGlobalRef(endsArray_);
+    env->DeleteGlobalRef(stylesArray_);
+    env->DeleteGlobalRef(spansArray_);
+    const jsize capacity = std::max<jsize>(count * 2, 256);
+    ScopedLocalRef ends(env, env->NewIntArray(capacity));
+    ScopedLocalRef styles(env, env->NewByteArray(capacity));
+    ScopedLocalRef spans(env, env->NewByteArray(capacity));
+    endsArray_ = static_cast<jintArray>(env->NewGlobalRef(ends.get()));
+    stylesArray_ = static_cast<jbyteArray>(env->NewGlobalRef(styles.get()));
+    spansArray_ = static_cast<jbyteArray>(env->NewGlobalRef(spans.get()));
   }
   env->SetCharArrayRegion(textArray_, 0, textLength, reinterpret_cast<const jchar*>(text_.data()));
-  env->SetIntArrayRegion(fieldArray_, 0, fieldCount, fields_.data());
-
-  const size_t count = misses_.size();
-  size_t from = 0;
-  while (from < count) {
-    ScopedLocalRef bitmap(env, env->CallObjectMethod(rasterizer_, gRasterize, worker_, textArray_,
-                                                     fieldArray_, static_cast<jint>(from),
-                                                     static_cast<jint>(count)));
-    if (clearException(env, "GlyphRasterizer.onNativeRasterize")) return;
-    env->GetIntArrayRegion(fieldArray_, static_cast<jsize>(from * kKeyStride),
-                           static_cast<jsize>((count - from) * kKeyStride),
-                           fields_.data() + from * kKeyStride);
-    from = extract(env, bitmap.get(), keys, from, out);
-  }
+  env->SetIntArrayRegion(endsArray_, 0, count, ends_.data());
+  env->SetByteArrayRegion(stylesArray_, 0, count, styles_.data());
+  env->SetByteArrayRegion(spansArray_, 0, count, spans_.data());
+  Batch batch{*this, keys, out};
+  env->CallVoidMethod(rasterizer_, gRasterize, worker_, textArray_, endsArray_, stylesArray_,
+                      spansArray_, count, reinterpret_cast<jlong>(&batch));
+  clearException(env, "GlyphRasterizer.onNativeRasterize");
 }
 
-size_t GlyphRasterizerBridge::extract(JNIEnv* env, jobject bitmap, std::span<const GlyphKey> keys,
-                                      size_t from,
-                                      std::vector<std::shared_ptr<const GlyphBitmap>>& out) {
-  const size_t count = misses_.size();
+jboolean commitGlyphBatch(JNIEnv* env, jclass, jlong context, jobject bitmap, jint from, jint end,
+                          jintArray xs, jintArray ys, jintArray widths, jintArray heights,
+                          jintArray lefts, jintArray tops) {
+  auto& batch = *reinterpret_cast<GlyphRasterizerBridge::Batch*>(context);
+  auto& bridge = batch.bridge;
+  const jsize count = end - from;
+  const auto read = [&](jintArray array, std::vector<jint>& values) {
+    values.resize(count);
+    env->GetIntArrayRegion(array, 0, count, values.data());
+  };
+  read(xs, bridge.xs_);
+  read(ys, bridge.ys_);
+  read(widths, bridge.widths_);
+  read(heights, bridge.heights_);
+  read(lefts, bridge.lefts_);
+  read(tops, bridge.tops_);
+
   AndroidBitmapInfo info;
   void* pixels = nullptr;
   if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
       AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) {
-    return count;
+    return JNI_FALSE;
   }
   GlyphBitmapCache& cache = GlyphBitmapCache::shared();
-  size_t i = from;
-  for (; i < count; ++i) {
-    const jint* fields = &fields_[i * kKeyStride];
-    if (fields[kKeyWidth] < 0) break;
+  for (jsize i = 0; i < count; ++i) {
     std::shared_ptr<const GlyphBitmap> glyph;
-    if (fields[kKeyWidth] == 0) {
+    if (bridge.widths_[i] == 0) {
       glyph = std::make_shared<GlyphBitmap>();
     } else {
       const auto* slot = static_cast<const uint8_t*>(pixels) +
-                         static_cast<size_t>(fields[kKeyY]) * info.stride +
-                         static_cast<size_t>(fields[kKeyX]) * 4;
-      glyph = crop(slot, info.stride, fields);
+                         static_cast<size_t>(bridge.ys_[i]) * info.stride +
+                         static_cast<size_t>(bridge.xs_[i]) * 4;
+      glyph = crop(slot, info.stride, bridge.widths_[i], bridge.heights_[i],
+                   bridge.lefts_[i], bridge.tops_[i]);
     }
-    const GlyphKey& key = keys[misses_[i]];
-    cache.insert(fontKey_, key, glyph);
-    out[misses_[i]] = std::move(glyph);
+    const size_t index = bridge.misses_[from + i];
+    cache.insert(bridge.fontKey_, batch.keys[index], glyph);
+    batch.out[index] = std::move(glyph);
   }
   AndroidBitmap_unlockPixels(env, bitmap);
-  return i;
+  return JNI_TRUE;
 }
 
 bool registerGlyphRasterizer(JNIEnv* env) {
   jclass rasterizer = env->FindClass(kGlyphRasterizerClass);
   if (rasterizer == nullptr) return false;
-  gMetrics = env->GetMethodID(rasterizer, "onNativeMetrics", "()[I");
   gNewWorker = env->GetMethodID(rasterizer, "onNativeNewWorker", "()Ljava/lang/Object;");
-  gRasterize = env->GetMethodID(rasterizer, "onNativeRasterize",
-                                "(Ljava/lang/Object;[C[III)Landroid/graphics/Bitmap;");
+  gRasterize = env->GetMethodID(rasterizer, "onNativeRasterize", "(Ljava/lang/Object;[C[I[B[BIJ)V");
   env->DeleteLocalRef(rasterizer);
-  return gMetrics != nullptr && gNewWorker != nullptr && gRasterize != nullptr;
+  return gNewWorker != nullptr && gRasterize != nullptr;
 }
 
-}  // namespace ghostty_android
+}

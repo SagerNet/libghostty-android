@@ -1,35 +1,95 @@
 diff --git a/include/ghostty/vt/sys.h b/include/ghostty/vt/sys.h
-index 24f43c3ac..b0ee71494 100644
+index 24f43c3..8d0a991 100644
 --- a/include/ghostty/vt/sys.h
 +++ b/include/ghostty/vt/sys.h
-@@ -224,6 +224,8 @@ typedef enum GHOSTTY_ENUM_TYPED {
-      * Graphics Protocol. When cleared (NULL value), PNG decoding is
-      * unsupported and PNG image data will be rejected.
-      *
-+     * On Android, a built-in decoder is installed until this is set.
-+     *
-      * Input type: GhosttySysDecodePngFn (function pointer, or NULL)
-      */
-     GHOSTTY_SYS_OPT_DECODE_PNG = 2,
+@@ -298,6 +298,12 @@ GHOSTTY_API void ghostty_sys_log_stderr(void* userdata,
+                                          const uint8_t* message,
+                                          size_t message_len);
+
++GHOSTTY_API bool ghostty_sys_decode_png_wuffs(void* userdata,
++                                               const GhosttyAllocator* allocator,
++                                               const uint8_t* data,
++                                               size_t data_len,
++                                               GhosttySysImage* out);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/lib_vt.zig b/src/lib_vt.zig
+index f6a7e43..9b412ff 100644
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -251,6 +251,7 @@ comptime {
+         @export(&c.size_report_encode, .{ .name = "ghostty_size_report_encode" });
+         @export(&c.style_default, .{ .name = "ghostty_style_default" });
+         @export(&c.style_is_default, .{ .name = "ghostty_style_is_default" });
++        @export(&c.sys_decode_png_wuffs, .{ .name = "ghostty_sys_decode_png_wuffs" });
+         @export(&c.sys_log_stderr, .{ .name = "ghostty_sys_log_stderr" });
+         @export(&c.sys_set, .{ .name = "ghostty_sys_set" });
+         @export(&c.cell_get, .{ .name = "ghostty_cell_get" });
+diff --git a/src/terminal/c/abi/symbols.txt b/src/terminal/c/abi/symbols.txt
+index b809aa3..2ed79e7 100644
+--- a/src/terminal/c/abi/symbols.txt
++++ b/src/terminal/c/abi/symbols.txt
+@@ -169,6 +169,7 @@ ghostty_snapshot_encode_alloc
+ ghostty_snapshot_encode_buf
+ ghostty_style_default
+ ghostty_style_is_default
++ghostty_sys_decode_png_wuffs
+ ghostty_sys_log_stderr
+ ghostty_sys_set
+ ghostty_terminal_compress
+diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
+index 9ae1f10..264f712 100644
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -191,6 +191,7 @@ pub const row_get_multi = row.get_multi;
+ pub const style_default = style.default_style;
+ pub const style_is_default = style.style_is_default;
+
++pub const sys_decode_png_wuffs = sys.decodePngWuffs;
+ pub const sys_log_stderr = sys.logStderr;
+ pub const sys_set = sys.set;
+
+diff --git a/src/terminal/c/sys.zig b/src/terminal/c/sys.zig
+index 03f3ff4..59ca6cd 100644
+--- a/src/terminal/c/sys.zig
++++ b/src/terminal/c/sys.zig
+@@ -90,6 +90,24 @@ const Global = struct {
+ /// Global state for the C sys interface.
+ var global: Global = .{};
+
++pub fn decodePngWuffs(
++    _: ?*anyopaque,
++    allocator: *const CAllocator,
++    data: [*]const u8,
++    len: usize,
++    out: *Image,
++) callconv(lib.calling_conv) bool {
++    if (comptime !lib.feature(.kitty_graphics)) return false;
++    const image = terminal_sys.decodePngWuffs(allocator.zig(), data[0..len]) catch return false;
++    out.* = .{
++        .width = image.width,
++        .height = image.height,
++        .data = image.data.ptr,
++        .data_len = image.data.len,
++    };
++    return true;
++}
++
+ /// Zig-compatible wrapper that calls through to the stored C callback.
+ /// The C callback allocates the pixel data through the provided allocator,
+ /// so we can take ownership directly.
 diff --git a/src/terminal/sys.zig b/src/terminal/sys.zig
-index 3f6b5017d..f85fd6de6 100644
+index 3f6b501..bf65596 100644
 --- a/src/terminal/sys.zig
 +++ b/src/terminal/sys.zig
-@@ -9,6 +9,7 @@
- //! swap out implementations as needed at startup to provide their own
- //! implementations.
- const std = @import("std");
-+const builtin = @import("builtin");
- const Allocator = std.mem.Allocator;
- const build_options = @import("terminal_options");
- 
-@@ -16,7 +17,8 @@ const build_options = @import("terminal_options");
- /// and the exact semantics are up to callers. For example, the Kitty Graphics
- /// Protocol will work but cannot accept PNG images.
- pub var decode_png: ?DecodePngFn = png: {
--    if (build_options.artifact == .lib) break :png null;
-+    if (build_options.artifact == .lib and
-+        !(builtin.target.abi.isAndroid() and build_options.kitty_graphics)) break :png null;
-     break :png &decodePngWuffs;
+@@ -32,7 +32,7 @@ pub const Image = struct {
+     data: []u8,
  };
  
+-fn decodePngWuffs(
++pub fn decodePngWuffs(
+     alloc: Allocator,
+     data: []const u8,
+ ) DecodeError!Image {

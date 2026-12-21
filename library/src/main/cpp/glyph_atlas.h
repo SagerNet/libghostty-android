@@ -3,10 +3,12 @@
 #include <GLES3/gl3.h>
 #include <jni.h>
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include "glyph_cache.h"
@@ -39,13 +41,13 @@ class GlyphAtlas {
   GlyphAtlas(const GlyphAtlas&) = delete;
   GlyphAtlas& operator=(const GlyphAtlas&) = delete;
 
-  // Never recycles a layer used in `frame`. A recycled layer is reported in
+  // Never recycles a layer used in `epoch`. A recycled layer is reported in
   // `recycled` so the regions on it can be forgotten.
-  std::optional<AtlasRegion> allocate(int32_t width, int32_t height, uint64_t frame,
+  std::optional<AtlasRegion> allocate(int32_t width, int32_t height, uint64_t epoch,
                                       std::optional<uint16_t>& recycled);
   // `pixels` has width * height texels of the region, `rowLengthPx` texels per row.
   void upload(const AtlasRegion& region, const uint8_t* pixels, int32_t rowLengthPx);
-  void markUsed(uint16_t layer, uint64_t frame) { layers_[layer].lastUsed = frame; }
+  void markUsed(uint16_t layer, uint64_t epoch) { layers_[layer].lastUsed = epoch; }
 
   GLuint texture() const { return texture_; }
   int32_t layerSize() const { return layerSize_; }
@@ -111,20 +113,19 @@ class GlyphStore {
 
   const GlyphEntry& entry(uint32_t index) const { return entries_[index]; }
 
-  // Marks a resident glyph's layer used in `frame`, or queues a missing one
-  // for resolve.
-  void use(uint32_t index, uint64_t frame) {
+  void use(uint32_t index, uint64_t epoch) {
     GlyphEntry& e = entries_[index];
     if (e.state == GlyphState::Resident) {
-      (e.color ? color_ : coverage_).markUsed(e.region.layer, frame);
+      (e.color ? color_ : coverage_).markUsed(e.region.layer, epoch);
     } else if (e.state == GlyphState::Missing && !queued_[index]) {
       queued_[index] = true;
       missing_.push_back(index);
     }
   }
   bool hasMissing() const { return !missing_.empty(); }
-  // Draws or rasterizes every queued glyph and uploads it. No locks held.
-  void resolve(JNIEnv* env, GlyphRasterizerBridge& bridge, uint64_t frame);
+  void resolve(JNIEnv* env, GlyphRasterizerBridge& bridge, uint64_t epoch);
+
+  void finishFrame() { deferred_.clear(); }
 
   // Text keys of all printable ASCII in the four styles, for warming up.
   static std::vector<GlyphKey> asciiKeys();
@@ -135,17 +136,28 @@ class GlyphStore {
   void releaseTextures(bool contextLost);
 
  private:
-  enum class Source : uint8_t { Text, Procedural, Sprite };
-  struct Origin {
-    Source source;
-    uint8_t cellSpan;
-    // Text: index into textKeys_; Procedural: code point; Sprite: Sprite.
-    uint32_t value;
+  struct TextOrigin {
+    uint32_t keyIndex;
   };
+  struct ProceduralOrigin {
+    uint32_t codepoint;
+    uint8_t cellSpan;
+    bool operator==(const ProceduralOrigin&) const = default;
+  };
+  struct ProceduralHash {
+    size_t operator()(const ProceduralOrigin& key) const {
+      return std::hash<uint32_t>{}(key.codepoint) * 31 + key.cellSpan;
+    }
+  };
+  struct SpriteOrigin {
+    Sprite sprite;
+    uint8_t cellSpan;
+  };
+  using Origin = std::variant<TextOrigin, ProceduralOrigin, SpriteOrigin>;
 
   uint32_t add(Origin origin);
-  void store(uint32_t index, int32_t width, int32_t height, int32_t left, int32_t top, bool color,
-             const uint8_t* pixels, uint64_t frame);
+  bool store(uint32_t index, int32_t width, int32_t height, int32_t left, int32_t top, bool color,
+             const uint8_t* pixels, uint64_t epoch);
   void forgetLayer(bool color, uint16_t layer);
 
   CellMetrics metrics_{};
@@ -156,8 +168,10 @@ class GlyphStore {
   std::vector<bool> queued_;
   std::vector<GlyphKey> textKeys_;
   std::unordered_map<GlyphKey, uint32_t, GlyphKeyHash> textIndex_;
-  std::unordered_map<uint64_t, uint32_t> otherIndex_;
+  std::unordered_map<ProceduralOrigin, uint32_t, ProceduralHash> proceduralIndex_;
+  std::array<std::array<std::optional<uint32_t>, 2>, kSpriteCount> spriteIndex_{};
   std::vector<uint32_t> missing_;
+  std::unordered_map<uint32_t, std::shared_ptr<const GlyphBitmap>> deferred_;
 };
 
 }  // namespace ghostty_android

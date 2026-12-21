@@ -727,11 +727,13 @@ class Stroker {
 // Offsetting (z2d Path.offset): flattens, merges collinear segments and moves
 // every segment by `offset` toward the side the contour turns to when negative.
 
+enum class Winding : uint8_t { Unknown, Clockwise, CounterClockwise };
+
 struct OffsetSegment {
   Point p0;
   Point p1;
   Slope slope;
-  int orientation = 0;  // 1 clockwise, -1 counter-clockwise, 0 unknown.
+  Winding winding = Winding::Unknown;
 
   OffsetSegment(Point a, Point b) : p0(a), p1(b), slope(Slope::between(a, b).normalized()) {}
 };
@@ -748,8 +750,8 @@ struct OffsetContour {
       prev.p1 = p;
       return;
     }
-    current.orientation = cmp < 0 ? 1 : -1;
-    if (segments.size() == 1) segments[0].orientation = current.orientation;
+    current.winding = cmp < 0 ? Winding::Clockwise : Winding::CounterClockwise;
+    if (segments.size() == 1) segments[0].winding = current.winding;
     segments.push_back(current);
   }
 
@@ -761,12 +763,14 @@ struct OffsetContour {
       if (cmp == 0) {
         segments.back().p1 = segments[0].p0;
       } else {
-        current.orientation = cmp < 0 ? 1 : -1;
+        current.winding = cmp < 0 ? Winding::Clockwise : Winding::CounterClockwise;
         segments.push_back(current);
       }
     }
     closed = true;
-    segments[0].orientation = segments.back().slope.compareLinear(segments[0].slope) < 0 ? 1 : -1;
+    segments[0].winding = segments.back().slope.compareLinear(segments[0].slope) < 0
+                              ? Winding::Clockwise
+                              : Winding::CounterClockwise;
   }
 
   void alignSegments() {
@@ -850,14 +854,14 @@ Nodes offsetNodes(const Nodes& nodes, double offset) {
     points.clear();
     if (contour.closed) {
       contour.alignSegments();
-      const bool clockwise = segs[0].orientation == 1;
+      const bool clockwise = segs[0].winding == Winding::Clockwise;
       points.push_back(offsetJoint(segs.back(), segs[0], offset, clockwise));
       for (size_t i = 1; i < segs.size(); ++i) points.push_back(offsetJoint(segs[i - 1], segs[i], offset, clockwise));
-    } else if (segs[0].orientation == 0) {
+    } else if (segs[0].winding == Winding::Unknown) {
       points.push_back(offsetPoint(segs[0].p0, segs[0].slope, offset, true));
       points.push_back(offsetPoint(segs[0].p1, segs[0].slope, offset, true));
     } else {
-      const bool clockwise = segs[0].orientation == 1;
+      const bool clockwise = segs[0].winding == Winding::Clockwise;
       points.push_back(offsetPoint(segs[0].p0, segs[0].slope, offset, clockwise));
       for (size_t i = 1; i < segs.size(); ++i) points.push_back(offsetJoint(segs[i - 1], segs[i], offset, clockwise));
       points.push_back(offsetPoint(segs.back().p1, segs.back().slope, offset, clockwise));
@@ -956,9 +960,7 @@ class Canvas {
     clipTop_ = clipBottom_ = padY_;
   }
 
-  // `drawnHeight` differs from the cell height for full-height cursors, which
-  // are centered on the cell.
-  SpriteBitmap toBitmap(int cellHeight, int drawnHeight) {
+  SpriteBitmap toBitmap() {
     trim();
     const int w = sat(sat(width_, clipLeft_), clipRight_);
     const int h = sat(sat(height_, clipTop_), clipBottom_);
@@ -967,8 +969,7 @@ class Canvas {
     bitmap.width = w;
     bitmap.height = h;
     bitmap.left = clipLeft_ - padX_;
-    const int diff = cellHeight - drawnHeight;
-    bitmap.top = clipTop_ - padY_ + diff - diff / 2;
+    bitmap.top = clipTop_ - padY_;
     bitmap.pixels.resize(static_cast<size_t>(w) * h);
     for (int y = 0; y < h; ++y) {
       const auto src = pixels_.begin() + static_cast<ptrdiff_t>(y + clipTop_) * width_ + clipLeft_;
@@ -1212,12 +1213,12 @@ void hline(Canvas& c, int x1, int x2, int y, int thickness) { c.box(x1, y, x2, y
 void vline(Canvas& c, int y1, int y2, int x, int thickness) { c.box(x, y1, x + thickness, y2, kOn); }
 
 void hlineMiddle(const Draw& d, Thickness t) {
-  const int thick = px(t, d.m.boxThickness);
+  const int thick = px(t, d.m.underlineThickness);
   hline(d.c, 0, d.m.cellWidth, sat(d.m.cellHeight, thick) / 2, thick);
 }
 
 void vlineMiddle(const Draw& d, Thickness t) {
-  const int thick = px(t, d.m.boxThickness);
+  const int thick = px(t, d.m.underlineThickness);
   vline(d.c, 0, d.m.cellHeight, sat(d.m.cellWidth, thick) / 2, thick);
 }
 
@@ -1296,8 +1297,8 @@ void linesChar(const Draw& d, Lines l) {
   using enum Stroke;
   const CellMetrics& m = d.m;
   Canvas& c = d.c;
-  const int light = px(Thickness::Light, m.boxThickness);
-  const int heavy = px(Thickness::Heavy, m.boxThickness);
+  const int light = px(Thickness::Light, m.underlineThickness);
+  const int heavy = px(Thickness::Heavy, m.underlineThickness);
 
   const int hLightTop = sat(m.cellHeight, light) / 2;
   const int hLightBottom = hLightTop + light;
@@ -1415,7 +1416,7 @@ void lightDiagonalUpperRightToLowerLeft(const Draw& d) {
   const double fh = d.m.cellHeight;
   const double sx = std::min(1.0, fw / fh);
   const double sy = std::min(1.0, fh / fw);
-  d.c.line({fw + 0.5 * sx, -0.5 * sy}, {-0.5 * sx, fh + 0.5 * sy}, px(Thickness::Light, d.m.boxThickness));
+  d.c.line({fw + 0.5 * sx, -0.5 * sy}, {-0.5 * sx, fh + 0.5 * sy}, px(Thickness::Light, d.m.underlineThickness));
 }
 
 void lightDiagonalUpperLeftToLowerRight(const Draw& d) {
@@ -1423,7 +1424,7 @@ void lightDiagonalUpperLeftToLowerRight(const Draw& d) {
   const double fh = d.m.cellHeight;
   const double sx = std::min(1.0, fw / fh);
   const double sy = std::min(1.0, fh / fw);
-  d.c.line({-0.5 * sx, -0.5 * sy}, {fw + 0.5 * sx, fh + 0.5 * sy}, px(Thickness::Light, d.m.boxThickness));
+  d.c.line({-0.5 * sx, -0.5 * sy}, {fw + 0.5 * sx, fh + 0.5 * sy}, px(Thickness::Light, d.m.underlineThickness));
 }
 
 void lightDiagonalCross(const Draw& d) {
@@ -1432,7 +1433,7 @@ void lightDiagonalCross(const Draw& d) {
 }
 
 void boxArc(const Draw& d, Corner corner, Thickness thickness) {
-  const int thick = px(thickness, d.m.boxThickness);
+  const int thick = px(thickness, d.m.underlineThickness);
   const double fw = d.m.cellWidth;
   const double fh = d.m.cellHeight;
   const double ft = thick;
@@ -1539,8 +1540,8 @@ void draw2500_257F(const Draw& d) {
                   static_cast<Stroke>((packed >> 4) & 3), static_cast<Stroke>((packed >> 6) & 3)});
     return;
   }
-  const int light = px(Thickness::Light, d.m.boxThickness);
-  const int heavy = px(Thickness::Heavy, d.m.boxThickness);
+  const int light = px(Thickness::Light, d.m.underlineThickness);
+  const int heavy = px(Thickness::Heavy, d.m.underlineThickness);
   const int gap = std::max(4, light);
   switch (d.cp) {
     case 0x2504: return dashHorizontal(d, 3, light, gap);
@@ -1659,7 +1660,7 @@ void cornerTriangleOutline(const Draw& d, Corner corner) {
   path.lineTo(p[1].x, p[1].y);
   path.lineTo(p[2].x, p[2].y);
   path.close();
-  d.c.innerStroke(path, {static_cast<double>(px(Thickness::Light, d.m.boxThickness))}, kOn);
+  d.c.innerStroke(path, {static_cast<double>(px(Thickness::Light, d.m.underlineThickness))}, kOn);
 }
 
 void draw25E2_25E5(const Draw& d) {
@@ -1732,7 +1733,7 @@ void drawE0B1(const Draw& d) {
   p.moveTo(0, 0);
   p.lineTo(w, h / 2);
   p.lineTo(0, h);
-  d.c.stroke(p, {static_cast<double>(px(Thickness::Light, d.m.boxThickness))}, kOn);
+  d.c.stroke(p, {static_cast<double>(px(Thickness::Light, d.m.underlineThickness))}, kOn);
 }
 
 void drawE0B3(const Draw& d) {
@@ -1768,7 +1769,7 @@ void drawE0B5(const Draw& d) {
   p.lineTo(r, h - r);
   p.curveTo(r, h - r + r * c, r * c, h, 1, h);
   p.lineTo(0, h);
-  d.c.innerStroke(p, {static_cast<double>(d.m.boxThickness)}, kOn);
+  d.c.innerStroke(p, {static_cast<double>(d.m.underlineThickness)}, kOn);
 }
 
 void drawE0B6(const Draw& d) {
@@ -1784,7 +1785,7 @@ void drawE0B7(const Draw& d) {
 void drawE0D2(const Draw& d) {
   const double w = d.width;
   const double h = d.height;
-  const double t = d.m.boxThickness;
+  const double t = d.m.underlineThickness;
   {
     Path p = d.c.path();
     p.moveTo(0, 0);
@@ -1815,7 +1816,7 @@ void drawE0D4(const Draw& d) {
 
 void fadingLine(const Draw& d, Edge4 to) {
   const CellMetrics& m = d.m;
-  const int thick = px(Thickness::Light, m.boxThickness);
+  const int thick = px(Thickness::Light, m.underlineThickness);
   const int hTop = sat(m.cellHeight, thick) / 2;
   const int hBottom = hTop + thick;
   const int vLeft = sat(m.cellWidth, thick) / 2;
@@ -1845,7 +1846,7 @@ enum BranchBits : uint8_t { kBranchUp = 1, kBranchRight = 2, kBranchDown = 4, kB
 
 void branchNode(const Draw& d, uint8_t node) {
   const CellMetrics& m = d.m;
-  const int thick = px(Thickness::Light, m.boxThickness);
+  const int thick = px(Thickness::Light, m.underlineThickness);
   const double fw = m.cellWidth;
   const double fh = m.cellHeight;
   const double ft = thick;
@@ -2191,7 +2192,7 @@ void draw1FB7C_1FB97(const Draw& d) {
 
 void diagonalFill(const Draw& d, bool upperLeft) {
   d.c.clipToCell();
-  const int thick = px(Thickness::Light, d.m.boxThickness);
+  const int thick = px(Thickness::Light, d.m.underlineThickness);
   const int lineCount = d.m.cellWidth / (2 * thick);
   if (lineCount == 0) return;
   const double fw = d.m.cellWidth;
@@ -2230,7 +2231,7 @@ enum QuadBits : uint8_t { kTL = 1, kTR = 2, kBL = 4, kBR = 8 };
 void cornerDiagonalLines(const Draw& d, uint8_t corners) {
   const double fw = d.m.cellWidth;
   const double fh = d.m.cellHeight;
-  const double thick = px(Thickness::Light, d.m.boxThickness);
+  const double thick = px(Thickness::Light, d.m.underlineThickness);
   const double cx = d.m.cellWidth / 2 + d.m.cellWidth % 2;
   const double cy = d.m.cellHeight / 2 + d.m.cellHeight % 2;
   if (corners & kTL) d.c.line({cx, 0}, {0, cy}, thick);
@@ -2277,7 +2278,7 @@ void cellDiagonal(const Draw& d, Align from, Align to) {
   const double fw = d.m.cellWidth;
   const double fh = d.m.cellHeight;
   d.c.line({alignX(from.h, fw), alignY(from.v, fh)}, {alignX(to.h, fw), alignY(to.v, fh)},
-           px(Thickness::Light, d.m.boxThickness));
+           px(Thickness::Light, d.m.underlineThickness));
 }
 
 void draw1FBD0_1FBDF(const Draw& d) {
@@ -2324,7 +2325,7 @@ void legacyCircle(const Draw& d, Align position, bool filled) {
   const double x = alignX(position.h, fw);
   const double y = alignY(position.v, fh);
   const double r = 0.5 * std::min(fw, fh);
-  const double lineWidth = px(Thickness::Light, d.m.boxThickness);
+  const double lineWidth = px(Thickness::Light, d.m.underlineThickness);
   Path p = d.c.path();
   if (filled) {
     p.arc(x, y, r, 0, kPi * 2);
@@ -2417,7 +2418,7 @@ void circlePiece(const Draw& d, double x, double y, double w, double h, Corner c
   d.c.clipToCell();
   const double cw = kArcCoefficient * wdth;
   const double ch = kArcCoefficient * hght;
-  const double thick = d.m.boxThickness;
+  const double thick = d.m.underlineThickness;
   const double ht = thick * 0.5;
 
   Path p = d.c.path();
@@ -2467,7 +2468,7 @@ void draw1CC30_1CC3F(const Draw& d) {
 void draw1CC1B_1CC1E(const Draw& d) {
   const int w = d.width;
   const int h = d.height;
-  const int t = d.m.boxThickness;
+  const int t = d.m.underlineThickness;
   switch (d.cp) {
     case 0x1CC1B:
       linesChar(d, {.right = Stroke::Light, .left = Stroke::Light});
@@ -2507,7 +2508,7 @@ void draw1CE0C(const Draw& d) {
 void draw1CE16_1CE19(const Draw& d) {
   const int w = d.width;
   const int h = d.height;
-  const int t = d.m.boxThickness;
+  const int t = d.m.underlineThickness;
   linesChar(d, {.up = Stroke::Light, .down = Stroke::Light});
   switch (d.cp) {
     case 0x1CE16: return d.c.box(w / 2, 0, w, t, kOn);
@@ -2621,26 +2622,27 @@ void strikethrough(const Draw& d) {
 }
 
 void overline(const Draw& d) {
-  const int y = std::max(d.m.overlinePosition, -d.c.padY());
-  d.c.rect(0, y, d.width, d.m.overlineThickness, kOn);
+  d.c.rect(0, 0, d.width, d.m.underlineThickness, kOn);
 }
+
+constexpr int kCursorThicknessPx = 1;
 
 void cursorBlock(const Draw& d) { d.c.rect(0, 0, d.width, d.height, kOn); }
 
 void cursorHollow(const Draw& d) {
-  const int t = d.m.cursorThickness;
+  const int t = kCursorThicknessPx;
   d.c.rect(0, 0, d.width, d.height, kOn);
   d.c.rect(t, t, sat(d.width, t * 2), sat(d.height, t * 2), kOff);
 }
 
 void cursorBar(const Draw& d) {
-  const int t = d.m.cursorThickness;
+  const int t = kCursorThicknessPx;
   d.c.rect(-((t + 1) / 2), 0, t, d.height, kOn);
 }
 
 void cursorUnderline(const Draw& d) {
   const int y = std::min(d.m.underlinePosition, sat(d.height + d.c.padY(), d.m.underlineThickness));
-  d.c.rect(0, y, d.width, d.m.cursorThickness, kOn);
+  d.c.rect(0, y, d.width, kCursorThicknessPx, kOn);
 }
 
 // Ghostty draws the lock cursor with U+F023 (Font Awesome lock) from its
@@ -2784,14 +2786,12 @@ SpriteBitmap drawCodepoint(uint32_t codepoint, int32_t cellSpan, const CellMetri
   const int height = metrics.cellHeight;
   Canvas canvas(width, height);
   draw({codepoint, canvas, width, height, metrics});
-  return canvas.toBitmap(metrics.cellHeight, height);
+  return canvas.toBitmap();
 }
 
 SpriteBitmap drawSprite(Sprite sprite, int32_t cellSpan, const CellMetrics& metrics) {
   const int width = metrics.cellWidth * std::max(cellSpan, 1);
-  const bool cursorHeight =
-      sprite == Sprite::CursorBlock || sprite == Sprite::CursorHollow || sprite == Sprite::CursorBar;
-  const int height = cursorHeight ? metrics.cursorHeight : metrics.cellHeight;
+  const int height = metrics.cellHeight;
   Canvas canvas(width, height);
   const Draw d{0, canvas, width, height, metrics};
   switch (sprite) {
@@ -2832,7 +2832,7 @@ SpriteBitmap drawSprite(Sprite sprite, int32_t cellSpan, const CellMetrics& metr
       cursorLock(d);
       break;
   }
-  return canvas.toBitmap(metrics.cellHeight, height);
+  return canvas.toBitmap();
 }
 
 }  // namespace ghostty_android

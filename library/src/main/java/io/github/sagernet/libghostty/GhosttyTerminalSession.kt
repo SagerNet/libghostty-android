@@ -19,19 +19,24 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/**
- * Output is parsed on a thread owned by the session. State flows and [EventListener] methods are
- * updated on the main thread. [Transport.sendInput] is called on the main thread for user input
- * and on the parse thread for protocol replies; [BacklogListener] is called on the thread that
- * crossed the watermark. Both must be thread safe and must not block.
- */
 public class GhosttyTerminalSession private constructor(
     context: Context,
-    options: Options,
-    snapshot: ByteArray?,
+    options: Options?,
+    createHandle: (GhosttyTerminalSession) -> Long,
 ) : Closeable {
 
-    public constructor(context: Context, options: Options = Options()) : this(context, options, null)
+    public constructor(context: Context, options: Options = Options()) : this(context, options, { owner ->
+        SessionNative.create(
+            owner,
+            options.columns,
+            options.rows,
+            options.maxScrollbackBytes,
+            options.reportedVersion,
+            options.terminfoName,
+            options.defaultCursorStyle.nativeValue,
+            options.defaultCursorBlink,
+        )
+    })
 
     public class Options(
         public val columns: Int = 80,
@@ -64,11 +69,17 @@ public class GhosttyTerminalSession private constructor(
     }
 
     public fun interface BacklogListener {
-        /** True once 4 MiB of output is waiting to be parsed; false once it drains to 1 MiB. */
         public fun onBacklogChanged(session: GhosttyTerminalSession, backlogged: Boolean)
     }
 
+    public enum class ClipboardReadPolicy(internal val nativeValue: Int) {
+        DENY(SessionAbi.CLIPBOARD_READ_DENY),
+        ASK(SessionAbi.CLIPBOARD_READ_ASK),
+        ALLOW(SessionAbi.CLIPBOARD_READ_ALLOW),
+    }
+
     private val context = context.applicationContext
+    private val clipboardManager = this.context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -76,21 +87,16 @@ public class GhosttyTerminalSession private constructor(
     private val handleLock = Any()
 
     @Volatile
-    private var handle: Long = SessionNative.create(
-        this,
-        options.columns,
-        options.rows,
-        options.maxScrollbackBytes,
-        options.reportedVersion,
-        options.terminfoName,
-        options.defaultCursorStyle.nativeValue,
-        options.defaultCursorBlink,
-        snapshot,
-    )
+    private var handle: Long = createHandle(this)
 
-    /** NativeSession pointer for `ghostty_android_session_feed`; 0 after [close]. */
-    public val nativeHandle: Long
+    internal val nativeHandle: Long
         get() = handle
+
+    @Volatile
+    private var feedToken = if (handle == 0L) 0L else SessionNative.feedHandle(handle)
+
+    public val feedHandle: Long
+        get() = feedToken
 
     public var eventListener: EventListener? = null
 
@@ -154,11 +160,39 @@ public class GhosttyTerminalSession private constructor(
     internal var activeSearch: GhosttySearchSession? = null
 
     @Volatile
-    private var clipboardReadApproved = false
-    private val clipboardReadPromptPending = AtomicBoolean(false)
+    @set:MainThread
+    public var clipboardReadPolicy: ClipboardReadPolicy = ClipboardReadPolicy.ASK
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value != ClipboardReadPolicy.ASK) cancelClipboardPrompt()
+            if (handle != 0L) SessionNative.setClipboardReadPolicy(handle, value.nativeValue)
+        }
 
-    private var columns = options.columns
-    private var rows = options.rows
+    private var pendingClipboardPrompt: ClipboardPrompt? = null
+
+    private inner class ClipboardPrompt {
+        fun complete(approved: Boolean) {
+            if (pendingClipboardPrompt !== this) return
+            pendingClipboardPrompt = null
+            if (approved) clipboardReadPolicy = ClipboardReadPolicy.ALLOW
+        }
+    }
+
+    internal fun cancelClipboardPrompt() {
+        pendingClipboardPrompt = null
+    }
+
+    private fun requestClipboardRead() {
+        val view = attachedView ?: return
+        if (!view.isShown || pendingClipboardPrompt != null || clipboardReadPolicy != ClipboardReadPolicy.ASK) return
+        val prompt = ClipboardPrompt()
+        pendingClipboardPrompt = prompt
+        view.uiHandler.requestClipboardRead(view.context, prompt::complete)
+    }
+
+    private var columns = options?.columns ?: 0
+    private var rows = options?.rows ?: 0
     private var cellWidthPx = 0
     private var cellHeightPx = 0
     private var sentColumns = 0
@@ -175,13 +209,13 @@ public class GhosttyTerminalSession private constructor(
 
     init {
         if (handle == 0L) {
-            check(snapshot != null) { "failed to create terminal" }
+            check(options == null) { "failed to create terminal" }
         } else {
+            _title.value = SessionNative.title(handle).ifEmpty { null }
+            _workingDirectory.value = pwdToPath(SessionNative.workingDirectory(handle))
+            _effectiveBackgroundColor.value = SessionNative.effectiveBackgroundColor(handle)
             registerMemoryTrim(this.context)
             liveSessions.add(this)
-            // The initial title, working directory and background are pending
-            // without a dispatch.
-            if (Looper.myLooper() == Looper.getMainLooper()) drainUiEvents() else mainHandler.post(drainUiEvents)
         }
     }
 
@@ -192,7 +226,7 @@ public class GhosttyTerminalSession private constructor(
     }
 
     @AnyThread
-    public fun feedOutput(data: ByteArray, offset: Int = 0, length: Int = data.size) {
+    public fun feedOutput(data: ByteArray, offset: Int = 0, length: Int = data.size - offset) {
         feed(data, offset, length, replay = false)
     }
 
@@ -203,7 +237,7 @@ public class GhosttyTerminalSession private constructor(
     }
 
     @AnyThread
-    public fun feedReplay(data: ByteArray, offset: Int = 0, length: Int = data.size) {
+    public fun feedReplay(data: ByteArray, offset: Int = 0, length: Int = data.size - offset) {
         feed(data, offset, length, replay = true)
     }
 
@@ -221,6 +255,7 @@ public class GhosttyTerminalSession private constructor(
     }
 
     private fun feed(data: ByteArray, offset: Int, length: Int, replay: Boolean) {
+        require(offset >= 0 && length >= 0 && offset <= data.size - length)
         if (length == 0) return
         synchronized(handleLock) {
             if (handle != 0L) SessionNative.feedArray(handle, data, offset, length, replay)
@@ -256,12 +291,12 @@ public class GhosttyTerminalSession private constructor(
         val handle = handle.takeIf { it != 0L } ?: return
         SessionNative.setTheme(
             handle,
-            theme.foreground.toRgb(),
-            theme.background.toRgb(),
-            theme.cursorColor.toRgb(),
-            theme.selectionBackground.toRgb(),
-            theme.selectionForeground.toRgb(),
-            IntArray(theme.palette.size) { theme.palette[it].toRgb() },
+            theme.foreground.opaqueColor(),
+            theme.background.opaqueColor(),
+            theme.cursorColor.opaqueColor(),
+            theme.selectionBackground.opaqueColor(),
+            theme.selectionForeground.opaqueColor(),
+            IntArray(theme.palette.size) { theme.palette[it].opaqueColor() },
         )
         _effectiveBackgroundColor.value = SessionNative.effectiveBackgroundColor(handle)
     }
@@ -308,6 +343,7 @@ public class GhosttyTerminalSession private constructor(
 
     @AnyThread
     override fun close() {
+        feedToken = 0L
         try {
             transport?.close()
         } catch (e: Exception) {
@@ -316,6 +352,7 @@ public class GhosttyTerminalSession private constructor(
         transport = null
         mainHandler.post {
             if (handle == 0L) return@post
+            cancelClipboardPrompt()
             activeSearch?.close()
             attachedView?.onSessionClosing(this)
             mainHandler.removeCallbacks(drainUiEvents)
@@ -337,6 +374,7 @@ public class GhosttyTerminalSession private constructor(
     @MainThread
     internal fun detach(view: GhosttyTerminalView) {
         if (attachedView !== view) return
+        cancelClipboardPrompt()
         attachedView = null
         SessionNative.setContentEventsEnabled(handle, false)
     }
@@ -354,11 +392,11 @@ public class GhosttyTerminalSession private constructor(
         this.rows = rows
         this.cellWidthPx = cellWidthPx
         this.cellHeightPx = cellHeightPx
-        SessionNative.resize(handle, columns, rows, cellWidthPx, cellHeightPx)
+        SessionNative.resize(handle, columns, rows, cellWidthPx, cellHeightPx)?.let(::sendInput)
         scheduleTransportResize()
     }
 
-    @MainThread
+    @AnyThread
     internal fun sendInput(data: ByteArray) {
         val currentTransport = transport ?: return
         try {
@@ -410,41 +448,42 @@ public class GhosttyTerminalSession private constructor(
     private fun drainUiEvents() {
         val handle = handle.takeIf { it != 0L } ?: return
         val events = SessionNative.takeUiEvents(handle)
-        if (events and SessionNative.UI_EVENT_TITLE != 0) {
+        if (events and SessionAbi.UI_EVENT_TITLE != 0) {
             _title.value = SessionNative.title(handle).ifEmpty { null }
         }
-        if (events and SessionNative.UI_EVENT_WORKING_DIRECTORY != 0) {
+        if (events and SessionAbi.UI_EVENT_WORKING_DIRECTORY != 0) {
             _workingDirectory.value = pwdToPath(SessionNative.workingDirectory(handle))
         }
-        if (events and SessionNative.UI_EVENT_PROGRESS != 0) {
+        if (events and SessionAbi.UI_EVENT_PROGRESS != 0) {
             _progress.value = progressFrom(SessionNative.progress(handle))
         }
-        if (events and SessionNative.UI_EVENT_BACKGROUND_COLOR != 0) {
+        if (events and SessionAbi.UI_EVENT_BACKGROUND_COLOR != 0) {
             _effectiveBackgroundColor.value = SessionNative.effectiveBackgroundColor(handle)
         }
-        if (events and SessionNative.UI_EVENT_CLIPBOARD_WRITE != 0) {
+        if (events and SessionAbi.UI_EVENT_CLIPBOARD_WRITE != 0) {
             val text = SessionNative.takeClipboardWrite(handle)
             if (!text.isNullOrEmpty()) {
-                clipboardManager.setPrimaryClip(ClipData.newPlainText(null, text))
+                writeClipboardText(text)
             }
         }
-        if (events and SessionNative.UI_EVENT_BELL != 0) {
+        if (events and SessionAbi.UI_EVENT_CLIPBOARD_READ_PROMPT != 0) requestClipboardRead()
+        if (events and SessionAbi.UI_EVENT_BELL != 0) {
             attachedView?.onSessionBell()
             eventListener?.onBell(this)
         }
-        if (events and SessionNative.UI_EVENT_NOTIFICATION != 0) {
+        if (events and SessionAbi.UI_EVENT_NOTIFICATION != 0) {
             while (true) {
                 val notification = SessionNative.takeNotification(handle) ?: break
                 eventListener?.onNotification(this, notification[0], notification[1])
             }
         }
-        if (events and SessionNative.UI_EVENT_SEARCH != 0) {
+        if (events and SessionAbi.UI_EVENT_SEARCH != 0) {
             activeSearch?.refresh()
         }
-        if (events and SessionNative.UI_EVENT_CONTENT != 0) {
+        if (events and SessionAbi.UI_EVENT_CONTENT != 0) {
             attachedView?.onSessionContentChanged()
         }
-        if (events and SessionNative.UI_EVENT_EXIT != 0) {
+        if (events and SessionAbi.UI_EVENT_EXIT != 0) {
             _exitStatus.value = SessionNative.exitCode(handle)
         }
     }
@@ -458,87 +497,55 @@ public class GhosttyTerminalSession private constructor(
     private fun progressFrom(packed: Int): GhosttyProgress? {
         if (packed < 0) return null
         val state = when (SessionNative.progressState(packed)) {
-            SessionNative.PROGRESS_STATE_SET -> GhosttyProgressState.SET
-            SessionNative.PROGRESS_STATE_ERROR -> GhosttyProgressState.ERROR
-            SessionNative.PROGRESS_STATE_INDETERMINATE -> GhosttyProgressState.INDETERMINATE
-            SessionNative.PROGRESS_STATE_PAUSE -> GhosttyProgressState.PAUSE
+            SessionAbi.PROGRESS_STATE_SET -> GhosttyProgressState.SET
+            SessionAbi.PROGRESS_STATE_ERROR -> GhosttyProgressState.ERROR
+            SessionAbi.PROGRESS_STATE_INDETERMINATE -> GhosttyProgressState.INDETERMINATE
+            SessionAbi.PROGRESS_STATE_PAUSE -> GhosttyProgressState.PAUSE
             else -> return null
         }
         return GhosttyProgress(state, SessionNative.progressPercent(packed))
     }
 
-    private val clipboardManager: ClipboardManager
-        get() = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-
     @MainThread
-    internal fun readClipboardText(): String? = clipboardManager
-        .primaryClip
-        ?.takeIf { it.itemCount > 0 }
-        ?.getItemAt(0)
-        ?.coerceToText(context)
-        ?.toString()
+    internal fun writeClipboardText(text: String) {
+        clipboardManager.setPrimaryClip(ClipData.newPlainText(null, text))
+    }
 
-    // Parse thread.
+    @AnyThread
+    internal fun readClipboardText(): String? = try {
+        clipboardManager.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(context)
+            ?.toString()
+            .orEmpty()
+    } catch (e: Exception) {
+        Log.e(TAG, "clipboard read failed", e)
+        null
+    }
+
     @Suppress("unused")
     private fun onNativeUiEvents() {
         mainHandler.post(drainUiEvents)
     }
 
-    // Parse thread.
     @Suppress("unused")
-    private fun onNativeWritePty(data: ByteArray) {
-        val currentTransport = transport ?: return
-        try {
-            currentTransport.sendInput(data)
-        } catch (e: Exception) {
-            Log.e(TAG, "transport send reply failed", e)
-            finish(-1)
-        }
-    }
+    private fun onNativeWritePty(data: ByteArray) = sendInput(data)
 
-    // Feeding thread or parse thread.
     @Suppress("unused")
     private fun onNativeBacklogChanged(backlogged: Boolean) {
         _isBacklogged.value = backlogged
         backlogListener?.onBacklogChanged(this, backlogged)
     }
 
-    // Parse thread. Null denies the read; the first denied read asks the user,
-    // and an approval applies to later reads.
     @Suppress("unused")
-    private fun onNativeClipboardRead(granted: Boolean): String? {
-        if (!granted && !clipboardReadApproved) {
-            if (clipboardReadPromptPending.compareAndSet(false, true)) {
-                mainHandler.post {
-                    val view = attachedView
-                    if (view == null) {
-                        clipboardReadPromptPending.set(false)
-                        return@post
-                    }
-                    view.uiHandler.requestClipboardRead(view.context) { approved ->
-                        clipboardReadPromptPending.set(false)
-                        if (approved) clipboardReadApproved = true
-                    }
-                }
-            }
-            return null
-        }
-        return try {
-            clipboardManager.primaryClip
-                ?.takeIf { it.itemCount > 0 }
-                ?.getItemAt(0)
-                ?.coerceToText(context)
-                ?.toString()
-                .orEmpty()
-        } catch (e: Exception) {
-            Log.e(TAG, "clipboard read failed", e)
-            null
-        }
-    }
+    private fun onNativeClipboardRead(): String? = readClipboardText()
 
-    // Parse thread.
     @Suppress("unused")
-    private fun onNativeClipboardHasText(): Boolean = try {
+    private fun onNativeClipboardHasText(): Boolean = hasClipboardContent()
+
+    @AnyThread
+    internal fun hasClipboardContent(): Boolean = try {
         clipboardManager.hasPrimaryClip()
     } catch (e: Exception) {
         Log.e(TAG, "clipboard query failed", e)
@@ -546,15 +553,13 @@ public class GhosttyTerminalSession private constructor(
     }
 
     public companion object {
-        /**
-         * Returns null when [snapshot] is not a complete snapshot. Only [Options.reportedVersion] and
-         * [Options.terminfoName] apply; every other option is restored from the snapshot.
-         */
         public fun restore(
             context: Context,
             snapshot: ByteArray,
             options: Options = Options(),
-        ): GhosttyTerminalSession? = GhosttyTerminalSession(context, options, snapshot).takeIf { it.handle != 0L }
+        ): GhosttyTerminalSession? = GhosttyTerminalSession(context, null) { owner ->
+            SessionNative.restore(owner, snapshot, options.reportedVersion, options.terminfoName)
+        }.takeIf { it.handle != 0L }
 
         private const val TAG = "GhosttyTerminalSession"
         private const val RESIZE_SEND_DEBOUNCE_MS = 100L
@@ -582,6 +587,6 @@ public class GhosttyTerminalSession private constructor(
             })
         }
 
-        private fun Int?.toRgb(): Int = this?.and(0xFFFFFF) ?: -1
+        private fun Int?.opaqueColor(): Int = this?.or(0xFF000000.toInt()) ?: 0
     }
 }

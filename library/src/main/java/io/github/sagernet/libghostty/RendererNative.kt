@@ -1,5 +1,6 @@
 package io.github.sagernet.libghostty
 
+import android.graphics.Bitmap
 import android.view.Surface
 
 // Natives registered by render_jni.cpp. Handles are NativeRenderer pointers;
@@ -13,14 +14,49 @@ internal object RendererNative {
 
     @JvmStatic external fun destroy(renderer: Long)
 
-    // 0 detaches; returns once the render thread no longer uses the previous session.
     @JvmStatic external fun setSession(renderer: Long, session: Long)
 
     // A null surface returns once the render thread no longer uses the previous one.
-    @JvmStatic external fun setSurface(renderer: Long, surface: Surface?, widthPx: Int, heightPx: Int)
+    @JvmStatic external fun setSurface(renderer: Long, surface: Surface?)
 
-    // Also ends a pinch preview.
-    @JvmStatic external fun setFont(renderer: Long, rasterizer: GlyphRasterizer)
+    fun setFont(renderer: Long, rasterizer: GlyphRasterizer, leftPx: Int, topPx: Int, pinchScale: Float) {
+        nativeSetFont(
+            renderer, rasterizer, rasterizer.fontKey, rasterizer.cellWidthPx, rasterizer.cellHeightPx,
+            rasterizer.baselinePx, rasterizer.underlinePositionPx, rasterizer.underlineThicknessPx,
+            rasterizer.strikethroughPositionPx, rasterizer.strikethroughThicknessPx, rasterizer.capHeightPx,
+            leftPx, topPx, pinchScale,
+        )
+    }
+
+    @JvmStatic private external fun nativeSetFont(
+        renderer: Long,
+        rasterizer: GlyphRasterizer,
+        fontKey: Int,
+        cellWidth: Int,
+        cellHeight: Int,
+        baseline: Int,
+        underlinePosition: Int,
+        underlineThickness: Int,
+        strikethroughPosition: Int,
+        strikethroughThickness: Int,
+        capHeight: Float,
+        leftPx: Int,
+        topPx: Int,
+        pinchScale: Float,
+    )
+
+    @JvmStatic external fun commitGlyphBatch(
+        context: Long,
+        bitmap: Bitmap,
+        from: Int,
+        end: Int,
+        xs: IntArray,
+        ys: IntArray,
+        widths: IntArray,
+        heights: IntArray,
+        lefts: IntArray,
+        tops: IntArray,
+    ): Boolean
 
     @JvmStatic external fun setPadding(renderer: Long, leftPx: Int, topPx: Int)
 
@@ -42,8 +78,7 @@ internal object RendererNative {
 
     @JvmStatic external fun stopScroll(renderer: Long)
 
-    // Whole pixels in [0, cellHeight) the grid is currently drawn shifted up by; any thread.
-    @JvmStatic external fun scrollOffset(renderer: Long): Float
+    @JvmStatic external fun scrollState(renderer: Long): Long
 
     // Scales the drawn grid around its top-left; 1 ends the preview.
     @JvmStatic external fun setPinchScale(renderer: Long, scale: Float)
@@ -55,4 +90,12 @@ internal object RendererNative {
 
     // ComponentCallbacks2 level; any thread.
     @JvmStatic external fun trimMemory(level: Int)
+}
+
+@JvmInline
+internal value class RendererScrollState(private val bits: Long) {
+    val offsetPx: Float get() = (bits and 0xFFFFL).toFloat()
+    val generation: Int get() = (bits ushr 16).toInt()
+    val isAnimating: Boolean get() = bits and (1L shl 48) != 0L
+    val isFlinging: Boolean get() = bits and (1L shl 49) != 0L
 }

@@ -38,7 +38,7 @@ internal class InternalSurfaceView(
     override fun surfaceCreated(holder: SurfaceHolder) {}
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        if (renderer != 0L) RendererNative.setSurface(renderer, holder.surface, width, height)
+        if (renderer != 0L) RendererNative.setSurface(renderer, holder.surface)
     }
 
     override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
@@ -46,6 +46,6 @@ internal class InternalSurfaceView(
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        if (renderer != 0L) RendererNative.setSurface(renderer, null, 0, 0)
+        if (renderer != 0L) RendererNative.setSurface(renderer, null)
     }
 }

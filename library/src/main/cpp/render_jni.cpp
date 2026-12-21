@@ -26,17 +26,23 @@ void destroy(JNIEnv*, jclass, jlong handle) {
 
 void setSession(JNIEnv*, jclass, jlong handle, jlong session) {
   uiThread.assertCurrent();
-  renderer(handle)->setSession(reinterpret_cast<NativeSession*>(session));
+  renderer(handle)->setSession(session ? *reinterpret_cast<SessionHandle*>(session) : nullptr);
 }
 
-void setSurface(JNIEnv* env, jclass, jlong handle, jobject surface, jint widthPx, jint heightPx) {
+void setSurface(JNIEnv* env, jclass, jlong handle, jobject surface) {
   uiThread.assertCurrent();
-  renderer(handle)->setSurface(env, surface, widthPx, heightPx);
+  renderer(handle)->setSurface(env, surface);
 }
 
-void setFont(JNIEnv* env, jclass, jlong handle, jobject rasterizer) {
+void nativeSetFont(JNIEnv* env, jclass, jlong handle, jobject rasterizer, jint fontKey,
+                   jint cellWidth, jint cellHeight, jint baseline, jint underlinePosition,
+                   jint underlineThickness, jint strikethroughPosition, jint strikethroughThickness,
+                   jfloat capHeight, jint leftPx, jint topPx, jfloat pinchScale) {
   uiThread.assertCurrent();
-  renderer(handle)->setFont(env, rasterizer);
+  const CellMetrics metrics{cellWidth, cellHeight, baseline, underlinePosition, underlineThickness,
+                            strikethroughPosition, strikethroughThickness, capHeight};
+  renderer(handle)->setFont(std::make_unique<GlyphRasterizerBridge>(env, rasterizer, fontKey, metrics),
+                            leftPx, topPx, pinchScale);
 }
 
 void setPadding(JNIEnv*, jclass, jlong handle, jint leftPx, jint topPx) {
@@ -84,7 +90,7 @@ void stopScroll(JNIEnv*, jclass, jlong handle) {
   renderer(handle)->stopScroll();
 }
 
-jfloat scrollOffset(JNIEnv*, jclass, jlong handle) { return renderer(handle)->scrollOffsetPx(); }
+jlong scrollState(JNIEnv*, jclass, jlong handle) { return static_cast<jlong>(renderer(handle)->scrollState()); }
 
 void setPinchScale(JNIEnv*, jclass, jlong handle, jfloat scale) {
   uiThread.assertCurrent();
@@ -108,8 +114,9 @@ const JNINativeMethod kMethods[] = {
     NATIVE(create, "()J"),
     NATIVE(destroy, "(J)V"),
     NATIVE(setSession, "(JJ)V"),
-    NATIVE(setSurface, "(JLandroid/view/Surface;II)V"),
-    NATIVE(setFont, "(JLio/github/sagernet/libghostty/GlyphRasterizer;)V"),
+    NATIVE(setSurface, "(JLandroid/view/Surface;)V"),
+    NATIVE(nativeSetFont, "(JLio/github/sagernet/libghostty/GlyphRasterizer;IIIIIIIIFIIF)V"),
+    NATIVE(commitGlyphBatch, "(JLandroid/graphics/Bitmap;II[I[I[I[I[I[I)Z"),
     NATIVE(setPadding, "(JII)V"),
     NATIVE(setVisible, "(JZ)V"),
     NATIVE(setFocused, "(JZ)V"),
@@ -119,7 +126,7 @@ const JNINativeMethod kMethods[] = {
     NATIVE(fling, "(JF)V"),
     NATIVE(releaseScroll, "(J)V"),
     NATIVE(stopScroll, "(J)V"),
-    NATIVE(scrollOffset, "(J)F"),
+    NATIVE(scrollState, "(J)J"),
     NATIVE(setPinchScale, "(JF)V"),
     NATIVE(setFrameRatePolicy, "(JZF)V"),
     NATIVE(requestFrame, "(J)V"),
@@ -128,7 +135,7 @@ const JNINativeMethod kMethods[] = {
 
 #undef NATIVE
 
-}  // namespace
+}
 
 bool registerRendererNatives(JNIEnv* env) {
   jclass holder = env->FindClass(kRendererNativeClass);
@@ -139,4 +146,4 @@ bool registerRendererNatives(JNIEnv* env) {
   return registered && registerGlyphRasterizer(env);
 }
 
-}  // namespace ghostty_android
+}

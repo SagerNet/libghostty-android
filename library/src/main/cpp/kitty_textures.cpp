@@ -9,10 +9,6 @@
 namespace ghostty_android {
 namespace {
 
-constexpr int64_t kNsPerMs = 1'000'000;
-// kitty_graphics.h: don't schedule animation redraws closer than the shortest
-// frame interval (120 Hz).
-constexpr int64_t kMinAnimationIntervalNs = 8 * kNsPerMs;
 // The ES 3.0 minimum, used when the query fails.
 constexpr GLint kMinMaxTextureSize = 2048;
 
@@ -111,12 +107,32 @@ void convertToRgba(const uint8_t* src, uint32_t width, uint32_t height,
 
 }  // namespace
 
-uint8_t* KittyTextures::PixelBuffer::reserve(size_t size) {
+uint8_t* PixelBuffer::reserve(size_t size) {
   if (size > capacity) {
     data.reset(new (std::nothrow) uint8_t[size]);
     capacity = data ? size : 0;
   }
   return data.get();
+}
+
+void KittyPixelBatch::append(KittyImageRequest request, uint32_t width, uint32_t height,
+                             GhosttyKittyImageFormat format, GhosttyString pixels) {
+  const uint32_t bpp = bytesPerPixel(format);
+  const uint64_t count = uint64_t(width) * height;
+  if (bpp == 0 || count == 0 || count > std::numeric_limits<uint64_t>::max() / 4 ||
+      count * bpp != pixels.len) return;
+
+  if (count_ == images_.size()) images_.emplace_back();
+  StagedImage& image = images_[count_];
+  uint8_t* copy = image.pixels.reserve(pixels.len);
+  if (!copy) return;
+  std::memcpy(copy, pixels.ptr, pixels.len);
+  image.imageId = request.imageId;
+  image.generation = request.generation;
+  image.width = width;
+  image.height = height;
+  image.format = format;
+  ++count_;
 }
 
 KittyTextures::KittyTextures() {
@@ -127,34 +143,9 @@ KittyTextures::KittyTextures() {
 
 KittyTextures::~KittyTextures() { ghostty_render_state_image_iterator_free(iterator_); }
 
-std::optional<int64_t> KittyTextures::tick(GhosttyTerminal terminal, int64_t nowNs) {
-  animating_ = false;
-  GhosttyKittyGraphics graphics = nullptr;
-  if (ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics) !=
-          GHOSTTY_SUCCESS ||
-      graphics == nullptr || nowNs < 0) {
-    return std::nullopt;
-  }
-  // 0 until something was ever stored: nothing can play.
-  uint64_t storageGeneration = 0;
-  if (ghostty_kitty_graphics_get(graphics, GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION,
-                                 &storageGeneration) != GHOSTTY_SUCCESS ||
-      storageGeneration == 0) {
-    return std::nullopt;
-  }
-  uint64_t nextMs = 0;
-  if (ghostty_kitty_graphics_animation_tick(graphics, uint64_t(nowNs / kNsPerMs), &nextMs) !=
-      GHOSTTY_SUCCESS) {
-    return std::nullopt;
-  }
-  animating_ = true;
-  constexpr uint64_t kMaxMs = uint64_t(std::numeric_limits<int64_t>::max() / kNsPerMs);
-  const int64_t dueNs = nextMs > kMaxMs ? std::numeric_limits<int64_t>::max()
-                                        : int64_t(nextMs) * kNsPerMs;
-  return std::max(dueNs, nowNs + kMinAnimationIntervalNs);
-}
-
-bool KittyTextures::collect(GhosttyRenderState state, int32_t cellWidth, int32_t cellHeight) {
+bool KittyTextures::syncPlacements(GhosttyRenderState state, int32_t cellWidth, int32_t cellHeight,
+                                   std::vector<KittyImageRequest>& missing) {
+  missing.clear();
   uint64_t generation = 0;
   if (ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION,
                                &generation) != GHOSTTY_SUCCESS) {
@@ -167,18 +158,16 @@ bool KittyTextures::collect(GhosttyRenderState state, int32_t cellWidth, int32_t
     listGeneration_ = generation;
     listCellWidth_ = cellWidth;
     listCellHeight_ = cellHeight;
-    rebuild(state, cellWidth, cellHeight);
+    rebuild(state, cellWidth, cellHeight, missing);
+    return true;
   }
-  // Non-empty only after a rebuild, or when a frame skipped readPixels.
-  return !requests_.empty();
+  return false;
 }
 
-void KittyTextures::rebuild(GhosttyRenderState state, int32_t cellWidth, int32_t cellHeight) {
+void KittyTextures::rebuild(GhosttyRenderState state, int32_t cellWidth, int32_t cellHeight,
+                            std::vector<KittyImageRequest>& missing) {
   placements_.clear();
-  // Requests of an earlier list are superseded.
-  requests_.clear();
   ++listEpoch_;
-  listsDirty_ = true;
   if (iterator_ == nullptr || cellWidth <= 0 || cellHeight <= 0) return;
   if (ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR, &iterator_) !=
       GHOSTTY_SUCCESS) {
@@ -252,7 +241,7 @@ void KittyTextures::rebuild(GhosttyRenderState state, int32_t cellWidth, int32_t
     if (texture.listEpoch == listEpoch_) continue;
     texture.listEpoch = listEpoch_;
     texture.wantedGeneration = generation;
-    if (texture.generation != generation) requests_.push_back({imageId, generation});
+    if (texture.generation != generation) missing.push_back({imageId, generation});
   }
 
   // Iteration order is not drawing order.
@@ -263,75 +252,8 @@ void KittyTextures::rebuild(GhosttyRenderState state, int32_t cellWidth, int32_t
   });
 }
 
-void KittyTextures::readPixels(GhosttyTerminal terminal) {
-  if (requests_.empty()) return;
-  GhosttyKittyGraphics graphics = nullptr;
-  if (ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics) ==
-          GHOSTTY_SUCCESS &&
-      graphics != nullptr) {
-    static constexpr GhosttyKittyGraphicsImageData kKeys[] = {
-        GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION,
-        GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,
-        GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,
-        GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,
-        GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
-    };
-    constexpr size_t kKeyCount = sizeof(kKeys) / sizeof(kKeys[0]);
-
-    for (const PixelRequest& request : requests_) {
-      GhosttyKittyGraphicsImage image = ghostty_kitty_graphics_image(graphics, request.imageId);
-      if (image == nullptr) continue;
-      uint64_t generation = 0;
-      uint32_t width = 0, height = 0;
-      GhosttyKittyImageFormat format{};
-      GhosttyString pixels{};
-      void* values[] = {&generation, &width, &height, &format, &pixels};
-      static_assert(sizeof(values) / sizeof(values[0]) == kKeyCount);
-      if (ghostty_kitty_graphics_image_get_multi(image, kKeyCount, kKeys, values, nullptr) !=
-              GHOSTTY_SUCCESS ||
-          generation != request.generation) {
-        continue;
-      }
-      const uint32_t bpp = bytesPerPixel(format);
-      const uint64_t pixelCount = uint64_t(width) * height;
-      if (bpp == 0 || pixelCount == 0 || pixelCount > std::numeric_limits<uint64_t>::max() / 4 ||
-          pixelCount * bpp != pixels.len) {
-        continue;
-      }
-
-      // A frame that skipped upload may have staged this image already.
-      size_t slot = 0;
-      while (slot < stagedCount_ && staged_[slot].imageId != request.imageId) ++slot;
-      if (slot == stagedCount_) {
-        if (stagedCount_ == staged_.size()) staged_.emplace_back();
-        ++stagedCount_;
-      }
-      StagedImage& staged = staged_[slot];
-      staged.imageId = request.imageId;
-      uint8_t* copy = staged.pixels.reserve(pixels.len);
-      if (copy == nullptr) {
-        // Keeps the slot; generation 0 never matches a wanted generation.
-        staged.generation = 0;
-        continue;
-      }
-      std::memcpy(copy, pixels.ptr, pixels.len);
-      staged.generation = generation;
-      staged.width = width;
-      staged.height = height;
-      staged.format = format;
-      buffersHeld_ = true;
-    }
-  }
-  requests_.clear();
-}
-
-void KittyTextures::upload() {
-  if (stagedCount_ == 0 && !listsDirty_) {
-    if (buffersHeld_ && !animating_) freeBuffers();
-    return;
-  }
-
-  if (stagedCount_ > 0) {
+void KittyTextures::upload(KittyPixelBatch& batch, bool keepBuffers) {
+  if (!batch.items().empty()) {
     if (maxTextureSize_ <= 0) {
       glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize_);
       maxTextureSize_ = std::max(maxTextureSize_, kMinMaxTextureSize);
@@ -346,23 +268,21 @@ void KittyTextures::upload() {
     glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
     glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
 
-    for (size_t i = 0; i < stagedCount_; ++i) uploadStaged(staged_[i]);
-    stagedCount_ = 0;
-    listsDirty_ = true;
+    for (const StagedImage& staged : batch.items()) uploadStaged(staged);
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, rowLength);
     glPixelStorei(GL_UNPACK_SKIP_PIXELS, skipPixels);
     glPixelStorei(GL_UNPACK_SKIP_ROWS, skipRows);
-
-    // An animation re-stages every frame; keep its buffers.
-    if (!animating_) freeBuffers();
   }
-
+  if (!keepBuffers) {
+    batch.releaseMemory();
+    converted_ = {};
+  }
   refreshLists();
 }
 
-void KittyTextures::uploadStaged(StagedImage& staged) {
+void KittyTextures::uploadStaged(const StagedImage& staged) {
   auto found = textures_.find(staged.imageId);
   if (found == textures_.end()) return;
   Texture& texture = found->second;
@@ -418,8 +338,6 @@ void KittyTextures::uploadStaged(StagedImage& staged) {
 }
 
 void KittyTextures::refreshLists() {
-  listsDirty_ = false;
-
   // Textures of images no longer on the list.
   std::vector<GLuint> doomed;
   for (auto it = textures_.begin(); it != textures_.end();) {
@@ -439,7 +357,6 @@ void KittyTextures::refreshLists() {
     auto found = textures_.find(placement.imageId);
     if (found == textures_.end()) continue;
     const Texture& texture = found->second;
-    // No pixels yet, or deleted or replaced before readPixels.
     if (texture.name == 0 || texture.generation != placement.generation) continue;
 
     const float imageWidth = float(texture.imageWidth);
@@ -473,13 +390,6 @@ void KittyTextures::refreshLists() {
   }
 }
 
-void KittyTextures::freeBuffers() {
-  staged_.clear();
-  stagedCount_ = 0;
-  converted_ = PixelBuffer{};
-  buffersHeld_ = false;
-}
-
 void KittyTextures::release(bool contextLost) {
   if (!contextLost) {
     std::vector<GLuint> names;
@@ -491,14 +401,12 @@ void KittyTextures::release(bool contextLost) {
   }
   textures_.clear();
   placements_.clear();
-  requests_.clear();
-  freeBuffers();
+  converted_ = {};
   belowBackground_.clear();
   belowText_.clear();
   aboveText_.clear();
   haveList_ = false;
   listState_ = nullptr;
-  listsDirty_ = false;
   maxTextureSize_ = 0;
 }
 

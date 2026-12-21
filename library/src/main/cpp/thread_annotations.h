@@ -53,15 +53,11 @@ class SCOPED_CAPABILITY MutexLock {
   bool locked_ = true;
 };
 
-// A capability held by exactly one thread for its whole life. Entry points
-// running on that thread call assertCurrent() once; functions confined to the
-// thread declare REQUIRES(role).
 class CAPABILITY("role") ThreadRole {
  public:
   void assertCurrent() const ASSERT_CAPABILITY(this) {}
 };
 
-// The Android main thread.
 inline ThreadRole uiThread;
 
-}  // namespace ghostty_android
+}

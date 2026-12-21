@@ -7,7 +7,9 @@ import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.text.TextRunShaper
 import android.os.Build
+import androidx.annotation.RequiresApi
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
@@ -23,7 +25,7 @@ internal class GlyphRasterizer private constructor(
     val typeface: Typeface,
     val textSizePx: Float,
 ) {
-    private val fontKey = nextFontKey.incrementAndGet()
+    val fontKey = nextFontKey.incrementAndGet()
 
     private val typefaces = Array(4) { style -> if (style == 0) typeface else Typeface.create(typeface, style) }
 
@@ -41,7 +43,7 @@ internal class GlyphRasterizer private constructor(
 
     val strikethroughThicknessPx: Int
 
-    private val capHeightPx: Float
+    val capHeightPx: Float
 
     private val scratchWidth: Int
 
@@ -82,7 +84,8 @@ internal class GlyphRasterizer private constructor(
         paint.getTextBounds(charArrayOf('H'), 0, 1, bounds)
         capHeightPx = if (bounds.isEmpty) -fontMetrics.ascent * 0.7f else -bounds.top.toFloat()
 
-        scratchWidth = max(MIN_SCRATCH_WIDTH, 2 * (MAX_CELL_SPAN * cellWidthPx + cellHeightPx))
+        val blocks = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 1 else 2
+        scratchWidth = max(MIN_SCRATCH_WIDTH, blocks * (MAX_CELL_SPAN * cellWidthPx + cellHeightPx))
     }
 
     private fun newPaint(style: Int): Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -96,49 +99,118 @@ internal class GlyphRasterizer private constructor(
         val bounds = Rect()
         var bitmap: Bitmap? = null
         var advances = FloatArray(16)
-        var transforms = FloatArray(0)
+        var xs = IntArray(0)
+        var ys = IntArray(0)
+        var widths = IntArray(0)
+        var heights = IntArray(0)
+        var lefts = IntArray(0)
+        var tops = IntArray(0)
+        var originXs = FloatArray(0)
+        var originYs = FloatArray(0)
+        var scales = FloatArray(0)
+        var pixels = IntArray(0)
+
+        fun reserve(count: Int) {
+            if (widths.size >= count) return
+            val capacity = max(count, widths.size * 2)
+            xs = IntArray(capacity)
+            ys = IntArray(capacity)
+            widths = IntArray(capacity)
+            heights = IntArray(capacity)
+            lefts = IntArray(capacity)
+            tops = IntArray(capacity)
+            originXs = FloatArray(capacity)
+            originYs = FloatArray(capacity)
+            scales = FloatArray(capacity)
+        }
+
+        fun differs(bitmap: Bitmap, x: Int, y: Int, width: Int, height: Int): Boolean {
+            if (pixels.size < 2 * width) pixels = IntArray(2 * width)
+            for (row in y until y + height) {
+                bitmap.getPixels(pixels, 0, 2 * width, x, row, 2 * width, 1)
+                for (i in 0 until width) if (pixels[i] != pixels[i + width]) return true
+            }
+            return false
+        }
     }
 
-    fun onNativeMetrics(): IntArray = intArrayOf(
-        fontKey,
-        cellWidthPx,
-        cellHeightPx,
-        baselinePx,
-        underlinePositionPx,
-        underlineThicknessPx,
-        strikethroughPositionPx,
-        strikethroughThicknessPx,
-        java.lang.Float.floatToRawIntBits(capHeightPx),
-    )
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun isLigature(text: CharArray, start: Int, length: Int, paint: Paint): Boolean {
+        val run = TextRunShaper.shapeTextRun(text, start, length, start, length, 0f, 0f, false, paint)
+        if (run.glyphCount() != length) return true
+        for (i in 0 until length) {
+            val pos = start + i
+            val single = TextRunShaper.shapeTextRun(text, pos, 1, pos, 1, 0f, 0f, false, paint)
+            if (single.glyphCount() != 1 || single.getGlyphId(0) != run.getGlyphId(i) ||
+                single.getFont(0) != run.getFont(i)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
 
     fun onNativeNewWorker(): Any = Worker(Array(4) { newPaint(it) })
 
-    fun onNativeRasterize(worker: Any, text: CharArray, keys: IntArray, from: Int, count: Int): Bitmap {
+    fun onNativeRasterize(
+        worker: Any,
+        text: CharArray,
+        textEnds: IntArray,
+        styles: ByteArray,
+        spans: ByteArray,
+        count: Int,
+        context: Long,
+    ) {
         worker as Worker
-        if (worker.transforms.size < (count - from) * TRANSFORM_STRIDE) {
-            worker.transforms = FloatArray((count - from) * TRANSFORM_STRIDE)
+        worker.reserve(count)
+        var from = 0
+        while (from < count) {
+            val end = drawPage(worker, text, textEnds, styles, spans, from, count)
+            if (!RendererNative.commitGlyphBatch(
+                    context, checkNotNull(worker.bitmap), from, end,
+                    worker.xs, worker.ys, worker.widths, worker.heights, worker.lefts, worker.tops,
+                )
+            ) {
+                return
+            }
+            from = end
         }
-        val transforms = worker.transforms
+    }
+
+    private fun drawPage(
+        worker: Worker,
+        text: CharArray,
+        textEnds: IntArray,
+        styles: ByteArray,
+        spans: ByteArray,
+        from: Int,
+        count: Int,
+    ): Int {
         val bounds = worker.bounds
         var cursorX = 0
         var cursorY = 0
         var rowHeight = 0
         var end = from
         while (end < count) {
-            val k = end * KEY_STRIDE
-            val start = keys[k + KEY_START]
-            val length = keys[k + KEY_END] - start
-            val style = keys[k + KEY_STYLE]
-            val cellSpan = keys[k + KEY_CELL_SPAN]
+            val slot = end - from
+            val start = if (end == 0) 0 else textEnds[end - 1]
+            val length = textEnds[end] - start
+            val style = styles[end].toInt()
+            val cellSpan = spans[end].toInt()
             val ligature = style and STYLE_LIGATURE != 0
             val paint = worker.paints[style and (Typeface.BOLD or Typeface.ITALIC)]
+            if (ligature && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !isLigature(text, start, length, paint)) {
+                worker.widths[slot] = 0
+                end++
+                continue
+            }
             if (worker.advances.size < length) worker.advances = FloatArray(max(length, worker.advances.size * 2))
             paint.getTextWidths(text, start, length, worker.advances)
             var advance = 0f
             for (i in 0 until length) advance += worker.advances[i]
             paint.getTextBounds(text, start, length, bounds)
             if (bounds.isEmpty) {
-                keys[k + KEY_WIDTH] = 0
+                worker.widths[slot] = 0
                 end++
                 continue
             }
@@ -180,7 +252,7 @@ internal class GlyphRasterizer private constructor(
             }
             val left = floor(originX + bounds.left * scale).toInt() - padX
             val top = floor(originY + bounds.top * scale).toInt() - padY
-            val blocks = if (ligature) 2 else 1
+            val blocks = if (ligature && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) 2 else 1
             val width = min(ceil(originX + bounds.right * scale).toInt() + padX - left, scratchWidth / blocks)
             val height = min(ceil(originY + bounds.bottom * scale).toInt() + padY - top, MAX_SCRATCH_HEIGHT)
             if (cursorX + width * blocks > scratchWidth) {
@@ -189,21 +261,19 @@ internal class GlyphRasterizer private constructor(
                 rowHeight = 0
             }
             if (cursorY + height > MAX_SCRATCH_HEIGHT && end > from) break
-            keys[k + KEY_X] = cursorX
-            keys[k + KEY_Y] = cursorY
-            keys[k + KEY_WIDTH] = width
-            keys[k + KEY_HEIGHT] = height
-            keys[k + KEY_LEFT] = left
-            keys[k + KEY_TOP] = top
-            val t = (end - from) * TRANSFORM_STRIDE
-            transforms[t] = originX
-            transforms[t + 1] = originY
-            transforms[t + 2] = scale
+            worker.xs[slot] = cursorX
+            worker.ys[slot] = cursorY
+            worker.widths[slot] = width
+            worker.heights[slot] = height
+            worker.lefts[slot] = left
+            worker.tops[slot] = top
+            worker.originXs[slot] = originX
+            worker.originYs[slot] = originY
+            worker.scales[slot] = scale
             cursorX += width * blocks
             rowHeight = max(rowHeight, height)
             end++
         }
-        if (end < count) keys[end * KEY_STRIDE + KEY_WIDTH] = -1
         val usedHeight = max(1, cursorY + rowHeight)
 
         val canvas = worker.canvas
@@ -224,22 +294,21 @@ internal class GlyphRasterizer private constructor(
         }
 
         for (index in from until end) {
-            val k = index * KEY_STRIDE
-            val width = keys[k + KEY_WIDTH]
+            val slot = index - from
+            val width = worker.widths[slot]
             if (width == 0) continue
-            val start = keys[k + KEY_START]
-            val length = keys[k + KEY_END] - start
-            val style = keys[k + KEY_STYLE]
+            val start = if (index == 0) 0 else textEnds[index - 1]
+            val length = textEnds[index] - start
+            val style = styles[index].toInt()
             val paint = worker.paints[style and (Typeface.BOLD or Typeface.ITALIC)]
-            val x = keys[k + KEY_X]
-            val y = keys[k + KEY_Y]
-            val height = keys[k + KEY_HEIGHT]
-            val cellX = (x - keys[k + KEY_LEFT]).toFloat()
-            val cellY = (y - keys[k + KEY_TOP]).toFloat()
-            val t = (index - from) * TRANSFORM_STRIDE
-            val originX = transforms[t]
-            val originY = transforms[t + 1]
-            val scale = transforms[t + 2]
+            val x = worker.xs[slot]
+            val y = worker.ys[slot]
+            val height = worker.heights[slot]
+            val cellX = (x - worker.lefts[slot]).toFloat()
+            val cellY = (y - worker.tops[slot]).toFloat()
+            val originX = worker.originXs[slot]
+            val originY = worker.originYs[slot]
+            val scale = worker.scales[slot]
 
             canvas.save()
             canvas.clipRect(x, y, x + width, y + height)
@@ -252,7 +321,7 @@ internal class GlyphRasterizer private constructor(
             }
             canvas.restore()
 
-            if (style and STYLE_LIGATURE != 0) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && style and STYLE_LIGATURE != 0) {
                 canvas.save()
                 canvas.clipRect(x + width, y, x + 2 * width, y + height)
                 paint.getTextWidths(text, start, length, worker.advances)
@@ -263,27 +332,15 @@ internal class GlyphRasterizer private constructor(
                     position += worker.advances[i]
                 }
                 canvas.restore()
+                if (!worker.differs(bitmap, x, y, width, height)) worker.widths[slot] = 0
             }
         }
-        return bitmap
+        return end
     }
 
     companion object {
-        private const val KEY_START = 0
-        private const val KEY_END = 1
-        private const val KEY_STYLE = 2
-        private const val KEY_CELL_SPAN = 3
-        private const val KEY_X = 4
-        private const val KEY_Y = 5
-        private const val KEY_WIDTH = 6
-        private const val KEY_HEIGHT = 7
-        private const val KEY_LEFT = 8
-        private const val KEY_TOP = 9
-        private const val KEY_STRIDE = 10
-
         private const val STYLE_LIGATURE = 1 shl 2
         private const val MAX_CELL_SPAN = 4
-        private const val TRANSFORM_STRIDE = 3
         private const val INK_PAD = 2
         private const val ITALIC_SKEW = 0.25f
         private const val EPSILON = 0.01f

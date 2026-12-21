@@ -3,6 +3,7 @@
 #include <GLES3/gl3.h>
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "kitty_textures.h"
@@ -10,17 +11,23 @@
 namespace ghostty_android {
 
 class GlyphAtlas;
+enum class AtlasFormat : uint8_t;
 
-// Instance positions are in cells of the grid, rows as viewport rows (the
-// overscan row below the viewport is `rows`); the vertex shader applies the
-// grid origin, the sub-row scroll offset and the pinch scale.
+struct PremulRgba8 {
+  uint8_t r, g, b, a;
+
+  static PremulRgba8 from(GhosttyColorRgb color, float alpha = 1.0f);
+  bool operator==(const PremulRgba8&) const = default;
+};
+
+static_assert(sizeof(PremulRgba8) == 4 && alignof(PremulRgba8) == 1);
+
 struct CellBgInstance {
   int16_t col;
   int16_t row;
   int16_t span;
   int16_t pad;
-  // Premultiplied RGBA8, R in the lowest byte.
-  uint32_t color;
+  PremulRgba8 color;
 };
 
 struct GlyphInstance {
@@ -35,8 +42,7 @@ struct GlyphInstance {
   uint16_t height;
   uint16_t layer;
   uint16_t pad;
-  // Premultiplied RGBA8 tint, R in the lowest byte; color glyphs use its alpha.
-  uint32_t color;
+  PremulRgba8 color;
 };
 
 struct FrameGeometry {
@@ -52,31 +58,19 @@ struct FrameGeometry {
   // Whole pixels the grid is drawn shifted up by.
   int32_t scrollOffsetPx;
   float scale;
-  // Premultiplied RGBA8, R in the lowest byte.
-  uint32_t clearColor;
+  PremulRgba8 clearColor;
 };
 
-struct FrameBatches {
-  std::vector<CellBgInstance> backgrounds;
-  std::vector<GlyphInstance> coverageGlyphs;
-  std::vector<GlyphInstance> colorGlyphs;
+static_assert(sizeof(CellBgInstance) == 12 && sizeof(GlyphInstance) == 24);
 
-  void clear() {
-    backgrounds.clear();
-    coverageGlyphs.clear();
-    colorGlyphs.clear();
-  }
-};
-
-// Shader programs, vertex arrays and triple-buffered streaming instance
-// buffers; draws a frame into framebuffer 0: clear, Kitty below background,
-// cell backgrounds, Kitty below text, coverage glyphs, color glyphs, Kitty
-// above text. Render thread with the context current.
 class GlPipeline {
  public:
   bool init();
-  void draw(const FrameGeometry& geometry, const FrameBatches& batches,
-            const KittyTextures& images, const GlyphAtlas& coverage, const GlyphAtlas& color);
+  bool beginFrame(const FrameGeometry& geometry, std::span<const CellBgInstance> backgrounds,
+                  const KittyTextures& images);
+  void drawGlyphBatch(const FrameGeometry& geometry, AtlasFormat format, const GlyphAtlas& atlas,
+                      std::span<const GlyphInstance> glyphs);
+  void endFrame(const FrameGeometry& geometry, const KittyTextures& images);
   // The GL objects are already gone when `contextLost`.
   void release(bool contextLost);
 
@@ -95,8 +89,7 @@ class GlPipeline {
 
   void setCommonUniforms(const Program& program, const FrameGeometry& geometry);
   void drawImages(const std::vector<ImageQuad>& quads, const FrameGeometry& geometry);
-  void drawGlyphs(const Program& program, const std::vector<GlyphInstance>& glyphs, size_t offset,
-                  const GlyphAtlas& atlas, const FrameGeometry& geometry);
+  void uploadInstances(const void* data, size_t size);
 
   Program background_;
   Program coverage_;
@@ -106,7 +99,6 @@ class GlPipeline {
   GLuint glyphVao_ = 0;
   GLuint imageVao_ = 0;
   GLuint buffers_[3] = {};
-  size_t bufferSizes_[3] = {};
   uint32_t nextBuffer_ = 0;
   GLuint nearestSampler_ = 0;
   GLuint linearSampler_ = 0;

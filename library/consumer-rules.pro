@@ -4,3 +4,6 @@
 -keepclasseswithmembers class io.github.sagernet.libghostty.** {
     *** onNative*(...);
 }
+-keep class io.github.sagernet.libghostty.SelectionRange {
+    <init>(int, int, int, int);
+}

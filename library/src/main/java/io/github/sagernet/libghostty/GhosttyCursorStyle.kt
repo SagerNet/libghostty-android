@@ -1,8 +1,8 @@
 package io.github.sagernet.libghostty
 
 public enum class GhosttyCursorStyle(internal val nativeValue: Int) {
-    BAR(0),
-    BLOCK(1),
-    UNDERLINE(2),
-    BLOCK_HOLLOW(3),
+    BAR(SessionAbi.CURSOR_STYLE_BAR),
+    BLOCK(SessionAbi.CURSOR_STYLE_BLOCK),
+    UNDERLINE(SessionAbi.CURSOR_STYLE_UNDERLINE),
+    BLOCK_HOLLOW(SessionAbi.CURSOR_STYLE_BLOCK_HOLLOW),
 }

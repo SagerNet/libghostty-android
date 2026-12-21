@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace ghostty_android {
 
@@ -79,13 +80,13 @@ bool GlyphAtlas::grow() {
   return true;
 }
 
-std::optional<AtlasRegion> GlyphAtlas::allocate(int32_t width, int32_t height, uint64_t frame,
+std::optional<AtlasRegion> GlyphAtlas::allocate(int32_t width, int32_t height, uint64_t epoch,
                                                 std::optional<uint16_t>& recycled) {
   recycled.reset();
   if (width + 2 * kGutter > layerSize_ || height + 2 * kGutter > layerSize_) return std::nullopt;
   for (size_t i = 0; i < layers_.size(); ++i) {
     if (auto region = place(static_cast<uint16_t>(i), width, height)) {
-      layers_[i].lastUsed = frame;
+      layers_[i].lastUsed = epoch;
       return region;
     }
   }
@@ -94,7 +95,7 @@ std::optional<AtlasRegion> GlyphAtlas::allocate(int32_t width, int32_t height, u
   } else {
     auto oldest = layers_.end();
     for (auto it = layers_.begin(); it != layers_.end(); ++it) {
-      if (it->lastUsed < frame && (oldest == layers_.end() || it->lastUsed < oldest->lastUsed)) {
+      if (it->lastUsed < epoch && (oldest == layers_.end() || it->lastUsed < oldest->lastUsed)) {
         oldest = it;
       }
     }
@@ -104,7 +105,7 @@ std::optional<AtlasRegion> GlyphAtlas::allocate(int32_t width, int32_t height, u
   }
   const auto index = recycled ? *recycled : static_cast<uint16_t>(layers_.size() - 1);
   auto region = place(index, width, height);
-  layers_[index].lastUsed = frame;
+  layers_[index].lastUsed = epoch;
   return region;
 }
 
@@ -145,7 +146,9 @@ void GlyphStore::reset(const CellMetrics& metrics) {
   queued_.clear();
   textKeys_.clear();
   textIndex_.clear();
-  otherIndex_.clear();
+  proceduralIndex_.clear();
+  spriteIndex_ = {};
+  deferred_.clear();
   missing_.clear();
 }
 
@@ -159,28 +162,24 @@ uint32_t GlyphStore::add(Origin origin) {
 
 uint32_t GlyphStore::text(const GlyphKey& key) {
   if (auto it = textIndex_.find(key); it != textIndex_.end()) return it->second;
-  const uint32_t index =
-      add({Source::Text, key.cellSpan, static_cast<uint32_t>(textKeys_.size())});
+  const uint32_t index = add(TextOrigin{static_cast<uint32_t>(textKeys_.size())});
   textKeys_.push_back(key);
   textIndex_.emplace(key, index);
   return index;
 }
 
 uint32_t GlyphStore::procedural(uint32_t codepoint, uint8_t cellSpan) {
-  const uint64_t key = (uint64_t{1} << 40) | (uint64_t{cellSpan} << 32) | codepoint;
-  if (auto it = otherIndex_.find(key); it != otherIndex_.end()) return it->second;
-  const uint32_t index = add({Source::Procedural, cellSpan, codepoint});
-  otherIndex_.emplace(key, index);
+  const ProceduralOrigin key{codepoint, cellSpan};
+  if (auto it = proceduralIndex_.find(key); it != proceduralIndex_.end()) return it->second;
+  const uint32_t index = add(key);
+  proceduralIndex_.emplace(key, index);
   return index;
 }
 
 uint32_t GlyphStore::sprite(Sprite sprite, uint8_t cellSpan) {
-  const auto value = static_cast<uint32_t>(sprite);
-  const uint64_t key = (uint64_t{2} << 40) | (uint64_t{cellSpan} << 32) | value;
-  if (auto it = otherIndex_.find(key); it != otherIndex_.end()) return it->second;
-  const uint32_t index = add({Source::Sprite, cellSpan, value});
-  otherIndex_.emplace(key, index);
-  return index;
+  auto& slot = spriteIndex_[static_cast<size_t>(sprite)][cellSpan - 1];
+  if (!slot) slot = add(SpriteOrigin{sprite, cellSpan});
+  return *slot;
 }
 
 void GlyphStore::forgetLayer(bool color, uint16_t layer) {
@@ -191,63 +190,71 @@ void GlyphStore::forgetLayer(bool color, uint16_t layer) {
   }
 }
 
-void GlyphStore::store(uint32_t index, int32_t width, int32_t height, int32_t left, int32_t top,
-                       bool color, const uint8_t* pixels, uint64_t frame) {
-  GlyphEntry& e = entries_[index];
+bool GlyphStore::store(uint32_t index, int32_t width, int32_t height, int32_t left, int32_t top,
+                       bool color, const uint8_t* pixels, uint64_t epoch) {
+  GlyphEntry& entry = entries_[index];
   if (width <= 0 || height <= 0) {
-    e.state = GlyphState::Empty;
-    return;
+    entry.state = GlyphState::Empty;
+    return true;
   }
   GlyphAtlas& atlas = color ? color_ : coverage_;
-  if (width + 2 > atlas.layerSize() || height + 2 > atlas.layerSize()) {
-    e.state = GlyphState::Failed;
-    return;
+  if (width + 2 * kGutter > atlas.layerSize() || height + 2 * kGutter > atlas.layerSize()) {
+    entry.state = GlyphState::Failed;
+    return true;
   }
+  entry.color = color;
   std::optional<uint16_t> recycled;
-  auto region = atlas.allocate(width, height, frame, recycled);
+  auto region = atlas.allocate(width, height, epoch, recycled);
+  if (!region) return false;
   if (recycled) forgetLayer(color, *recycled);
-  // Every layer holds glyphs of this frame; retried next frame.
-  if (!region) return;
   atlas.upload(*region, pixels, width);
-  GlyphEntry& stored = entries_[index];
-  stored.region = *region;
-  stored.left = static_cast<int16_t>(left);
-  stored.top = static_cast<int16_t>(top);
-  stored.color = color;
-  stored.state = GlyphState::Resident;
+  entry.region = *region;
+  entry.left = static_cast<int16_t>(left);
+  entry.top = static_cast<int16_t>(top);
+  entry.state = GlyphState::Resident;
+  return true;
 }
 
-void GlyphStore::resolve(JNIEnv* env, GlyphRasterizerBridge& bridge, uint64_t frame) {
+void GlyphStore::resolve(JNIEnv* env, GlyphRasterizerBridge& bridge, uint64_t epoch) {
   std::vector<GlyphKey> keys;
   std::vector<uint32_t> textEntries;
-  const std::vector<uint32_t> missing = std::move(missing_);
-  missing_.clear();
-  for (uint32_t index : missing) {
+  for (uint32_t index : missing_) {
     queued_[index] = false;
-    const Origin origin = origins_[index];
-    if (origin.source == Source::Text) {
-      keys.push_back(textKeys_[origin.value]);
-      textEntries.push_back(index);
+    const Origin& origin = origins_[index];
+    if (const auto* text = std::get_if<TextOrigin>(&origin)) {
+      if (auto it = deferred_.find(index); it != deferred_.end()) {
+        const GlyphBitmap& bitmap = *it->second;
+        if (store(index, bitmap.width, bitmap.height, bitmap.left, bitmap.top, bitmap.color,
+                  bitmap.pixels.data(), epoch)) deferred_.erase(it);
+      } else {
+        keys.push_back(textKeys_[text->keyIndex]);
+        textEntries.push_back(index);
+      }
       continue;
     }
-    const SpriteBitmap bitmap =
-        origin.source == Source::Procedural
-            ? drawCodepoint(origin.value, origin.cellSpan, metrics_)
-            : drawSprite(static_cast<Sprite>(origin.value), origin.cellSpan, metrics_);
+    SpriteBitmap bitmap;
+    if (const auto* code = std::get_if<ProceduralOrigin>(&origin)) {
+      bitmap = drawCodepoint(code->codepoint, code->cellSpan, metrics_);
+    } else {
+      const auto& sprite = std::get<SpriteOrigin>(origin);
+      bitmap = drawSprite(sprite.sprite, sprite.cellSpan, metrics_);
+    }
     store(index, bitmap.width, bitmap.height, bitmap.left, bitmap.top, false,
-          bitmap.pixels.data(), frame);
+          bitmap.pixels.data(), epoch);
   }
+  missing_.clear();
   if (keys.empty()) return;
   std::vector<std::shared_ptr<const GlyphBitmap>> bitmaps;
   bridge.rasterize(env, keys, bitmaps);
   for (size_t i = 0; i < textEntries.size(); ++i) {
-    const GlyphBitmap* bitmap = i < bitmaps.size() ? bitmaps[i].get() : nullptr;
-    if (bitmap == nullptr) {
-      entries_[textEntries[i]].state = GlyphState::Failed;
-      continue;
+    const uint32_t index = textEntries[i];
+    const auto& bitmap = bitmaps[i];
+    if (!bitmap) {
+      entries_[index].state = GlyphState::Failed;
+    } else if (!store(index, bitmap->width, bitmap->height, bitmap->left, bitmap->top,
+                      bitmap->color, bitmap->pixels.data(), epoch)) {
+      deferred_.emplace(index, std::move(bitmaps[i]));
     }
-    store(textEntries[i], bitmap->width, bitmap->height, bitmap->left, bitmap->top, bitmap->color,
-          bitmap->pixels.data(), frame);
   }
 }
 

@@ -2,6 +2,7 @@ package io.github.sagernet.libghostty.compose
 
 import android.graphics.Typeface
 import android.view.KeyEvent
+import android.view.View
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -34,11 +35,7 @@ public fun GhosttyTerminal(
 ) {
     val currentOnFontSizeChanged = rememberUpdatedState(onFontSizeChanged)
     val currentOnFinishedSessionKey = rememberUpdatedState(onFinishedSessionKey)
-    // Pinch zoom moves the view's font size away from the parameter; reapply
-    // only when the parameter itself changes, so recomposition does not undo
-    // the gesture.
     val appliedFontSize = remember { FloatHolder() }
-    val appliedVisible = remember { BooleanHolder() }
 
     AndroidView(
         factory = { context ->
@@ -56,20 +53,19 @@ public fun GhosttyTerminal(
         },
         modifier = modifier,
         update = { view ->
+            val becameVisible = isVisible && (state.view !== view || view.visibility != View.VISIBLE)
             state.view = view
             state.onOpenUrl = onOpenUrl
             state.onPasteRequested = onPasteRequested
             view.extraKeysState = state.extraKeys
             view.uiHandler = state
+            if (view.session !== session) state.dismissDialog()
             view.session = session
             view.typeface = typeface
-            view.isTerminalVisible = isVisible
+            view.visibility = if (isVisible) View.VISIBLE else View.INVISIBLE
             view.readOnly = readOnly
             view.onHardwareKeyShortcut = onHardwareKeyShortcut
-            if (appliedVisible.value != isVisible) {
-                appliedVisible.value = isVisible
-                if (isVisible && focusOnAttach) view.post { view.showIme() }
-            }
+            if (becameVisible && focusOnAttach) view.showIme()
             if (appliedFontSize.value != fontSizeSp) {
                 appliedFontSize.value = fontSizeSp
                 view.fontSizeSp = fontSizeSp
@@ -78,7 +74,10 @@ public fun GhosttyTerminal(
         },
         onRelease = { view ->
             view.session = null
-            if (state.view === view) state.view = null
+            if (state.view === view) {
+                state.dismissDialog()
+                state.view = null
+            }
         },
     )
 
@@ -92,8 +91,4 @@ public fun GhosttyTerminal(
 
 private class FloatHolder {
     var value = Float.NaN
-}
-
-private class BooleanHolder {
-    var value = false
 }

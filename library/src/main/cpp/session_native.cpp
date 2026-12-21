@@ -27,8 +27,8 @@ constexpr int kSearchTicksPerSlice = 64;
 constexpr int kWaiterYields = 8;
 constexpr auto kVisibleIdleCompressDelay = std::chrono::seconds(30);
 constexpr auto kHiddenIdleCompressDelay = std::chrono::seconds(5);
-constexpr uint32_t kDefaultForeground = 0xFFFFFF;
-constexpr uint32_t kDefaultBackground = 0x000000;
+constexpr GhosttyColorRgb kDefaultForeground{255, 255, 255};
+constexpr GhosttyColorRgb kDefaultBackground{};
 
 constexpr uint8_t kEncoderIndexMask = 0x3;
 constexpr uint8_t kEncoderFresh = 0x4;
@@ -37,16 +37,6 @@ int64_t monotonicNs() {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
-}
-
-uint32_t argb(GhosttyColorRgb color) {
-  return 0xFF000000u | (static_cast<uint32_t>(color.r) << 16) |
-         (static_cast<uint32_t>(color.g) << 8) | color.b;
-}
-
-GhosttyColorRgb rgb(uint32_t value) {
-  return {static_cast<uint8_t>((value >> 16) & 0xFF), static_cast<uint8_t>((value >> 8) & 0xFF),
-          static_cast<uint8_t>(value & 0xFF)};
 }
 
 GhosttyString ghosttyString(std::string_view value) {
@@ -203,28 +193,35 @@ GhosttyTerminal newTerminal(const SessionConfig& config) {
   }
   const size_t scrollbackBytes = static_cast<size_t>(config.maxScrollbackBytes);
   ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &scrollbackBytes);
-  const GhosttyColorRgb foreground = rgb(kDefaultForeground);
-  const GhosttyColorRgb background = rgb(kDefaultBackground);
-  ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &foreground);
-  ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &background);
+  ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &kDefaultForeground);
+  ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &kDefaultBackground);
   const auto style = static_cast<GhosttyCursorStyle>(config.cursorStyle);
   ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &style);
   ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &config.cursorBlink);
   return terminal;
 }
 
-}  // namespace
+}
 
-// Lifecycle
+std::shared_ptr<NativeSession> NativeSession::create(JNIEnv* env, jobject owner,
+                                                      const SessionConfig& config) {
+  return init(env, owner, newTerminal(config), config.reportedVersion, config.terminfoName);
+}
 
-NO_THREAD_SAFETY_ANALYSIS NativeSession* NativeSession::create(
-    JNIEnv* env, jobject owner, const SessionConfig& config, std::span<const uint8_t> snapshot) {
-  GhosttyTerminal terminal = snapshot.empty() ? newTerminal(config) : decodeSnapshot(snapshot);
+std::shared_ptr<NativeSession> NativeSession::restore(JNIEnv* env, jobject owner,
+                                                     std::span<const uint8_t> snapshot,
+                                                     std::string version, std::optional<std::string> terminfo) {
+  return init(env, owner, decodeSnapshot(snapshot), std::move(version), terminfo);
+}
+
+NO_THREAD_SAFETY_ANALYSIS std::shared_ptr<NativeSession> NativeSession::init(
+    JNIEnv* env, jobject owner, GhosttyTerminal terminal, std::string version,
+    const std::optional<std::string>& terminfo) {
   if (terminal == nullptr) return nullptr;
 
-  auto* session = new NativeSession();
+  auto session = std::shared_ptr<NativeSession>(new NativeSession());
   session->terminal_ = terminal;
-  session->reportedVersion_ = config.reportedVersion;
+  session->reportedVersion_ = std::move(version);
 
   bool created = ghostty_render_state_new(nullptr, &session->renderState_) == GHOSTTY_SUCCESS &&
                  ghostty_key_event_new(nullptr, &session->keyEvent_) == GHOSTTY_SUCCESS &&
@@ -235,18 +232,11 @@ NO_THREAD_SAFETY_ANALYSIS NativeSession* NativeSession::create(
   }
   if (!created) {
     __android_log_print(ANDROID_LOG_ERROR, kLogTag, "failed to create terminal session");
-    for (EncoderSet& set : session->encoderSets_) {
-      ghostty_mouse_encoder_free(set.mouse);
-      ghostty_key_encoder_free(set.key);
-    }
-    ghostty_mouse_event_free(session->mouseEvent_);
-    ghostty_key_event_free(session->keyEvent_);
-    ghostty_render_state_free(session->renderState_);
-    ghostty_terminal_free(terminal);
-    delete session;
     return nullptr;
   }
 
+  const GhosttyRenderStateOverscan overscan{0, 1};
+  ghostty_render_state_set(session->renderState_, GHOSTTY_RENDER_STATE_OPT_OVERSCAN, &overscan);
   const bool trackLastCell = true;
   for (EncoderSet& set : session->encoderSets_) {
     ghostty_mouse_encoder_set(set.mouse, GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL,
@@ -256,7 +246,7 @@ NO_THREAD_SAFETY_ANALYSIS NativeSession* NativeSession::create(
   const auto setCallback = [terminal](GhosttyTerminalOption option, auto callback) {
     ghostty_terminal_set(terminal, option, reinterpret_cast<const void*>(callback));
   };
-  ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_USERDATA, session);
+  ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_USERDATA, session.get());
   setCallback(GHOSTTY_TERMINAL_OPT_WRITE_PTY, &NativeSession::onWritePty);
   setCallback(GHOSTTY_TERMINAL_OPT_BELL, &NativeSession::onBell);
   setCallback(GHOSTTY_TERMINAL_OPT_XTVERSION, &NativeSession::onXtversion);
@@ -274,14 +264,13 @@ NO_THREAD_SAFETY_ANALYSIS NativeSession* NativeSession::create(
                        &kKittyImageStorageBytes);
   ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
                        &kContinuationMaxBytes);
-  if (config.terminfoName.has_value()) {
-    const GhosttyString name = ghosttyString(*config.terminfoName);
+  if (terminfo) {
+    const GhosttyString name = ghosttyString(*terminfo);
     ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_TERMINFO_NAME, &name);
   }
 
-  // A snapshot taken during a hold restores mode 2026 without a render hold callback.
   if (modeEnabled(terminal, GHOSTTY_MODE_SYNCHRONIZED_OUTPUT)) {
-    session->syncHold_ = {true, monotonicNs()};
+    session->syncHoldStartedNs_ = monotonicNs();
   }
 
   session->owner_ = env->NewGlobalRef(owner);
@@ -295,24 +284,28 @@ NO_THREAD_SAFETY_ANALYSIS NativeSession* NativeSession::create(
   }
   session->publishLocked();
   session->publishEncodersLocked();
-  // GhosttyTerminalSession drains these once it is constructed; the gate stays closed.
-  session->pendingUiEvents_.store(
-      std::exchange(session->pendingEvents_, 0) | ui_events::kTitle | ui_events::kWorkingDirectory |
-          ui_events::kBackgroundColor,
-      std::memory_order_relaxed);
-
-  session->parser_ = std::thread([session] { session->parseLoop(); });
+  session->pendingEvents_ = 0;
+  session->feedHandle_ = registerFeed(session->queue_);
+  session->parser_ = std::thread(&NativeSession::parseLoop, session.get());
   return session;
 }
 
-NO_THREAD_SAFETY_ANALYSIS void NativeSession::destroy(JNIEnv* env) {
+void NativeSession::close() {
+  unregisterFeed(feedHandle_);
+  closed_.store(true, std::memory_order_release);
   {
-    MutexLock lock(queueMutex_);
-    stopping_ = true;
+    MutexLock lock(queue_->mutex);
+    queue_->ring.releaseForExit();
+    queue_->stopping = true;
   }
-  queueChanged_.notify_all();
+  queue_->changed.notify_all();
   parser_.join();
+  MutexLock lock(terminalMutex_);
+  frameSignal_.reset();
+  releaseAnchors();
+}
 
+NativeSession::~NativeSession() {
   ghostty_search_free(search_);
   for (EncoderSet& set : encoderSets_) {
     ghostty_mouse_encoder_free(set.mouse);
@@ -322,131 +315,90 @@ NO_THREAD_SAFETY_ANALYSIS void NativeSession::destroy(JNIEnv* env) {
   ghostty_key_event_free(keyEvent_);
   ghostty_render_state_free(renderState_);
   ghostty_terminal_free(terminal_);
-  env->DeleteGlobalRef(owner_);
-  delete this;
-}
-
-// Producer side
-
-bool NativeSession::enqueue(const uint8_t* data, size_t length, FeedKind kind) {
-  if (length == 0) return false;
-  bool wasEmpty;
-  bool changed;
-  {
-    MutexLock lock(queueMutex_);
-    wasEmpty = ring_.empty();
-    changed = ring_.push(kind == FeedKind::Replay ? ChunkKind::Replay : ChunkKind::Output, data,
-                         length);
-  }
-  if (wasEmpty) queueChanged_.notify_one();
-  return changed;
-}
-
-void NativeSession::feed(const uint8_t* data, size_t length, FeedKind kind) {
-  if (enqueue(data, length, kind)) syncBacklogState();
-}
-
-void NativeSession::syncBacklogState() {
-  {
-    MutexLock lock(backlogNotifyMutex_);
-    if (backlogDelivering_) {
-      backlogRecheck_ = true;
-      return;
-    }
-    backlogDelivering_ = true;
-  }
-  for (;;) {
-    bool backlogged;
-    {
-      MutexLock lock(queueMutex_);
-      backlogged = ring_.backlogged();
-    }
-    if (backlogged != backlogDelivered_) {
-      backlogDelivered_ = backlogged;
-      upcalls::backlogChanged(owner_, backlogged);
-    }
-    MutexLock lock(backlogNotifyMutex_);
-    if (!backlogRecheck_) {
-      backlogDelivering_ = false;
-      return;
-    }
-    backlogRecheck_ = false;
-  }
+  if (owner_) currentEnv()->DeleteGlobalRef(owner_);
 }
 
 void NativeSession::enqueueExit(int32_t exitCode) {
   bool wasEmpty;
   {
-    MutexLock lock(queueMutex_);
-    wasEmpty = ring_.empty();
-    ring_.pushExit(exitCode);
+    MutexLock lock(queue_->mutex);
+    wasEmpty = queue_->ring.empty();
+    queue_->ring.pushExit(exitCode);
   }
-  if (wasEmpty) queueChanged_.notify_one();
+  if (wasEmpty) queue_->changed.notify_one();
 }
 
 void NativeSession::discardPendingOutput() {
   bool changed;
   {
-    MutexLock lock(queueMutex_);
-    changed = ring_.discardOutput();
+    MutexLock lock(queue_->mutex);
+    changed = queue_->ring.backlogged();
+    queue_->ring.discardOutput();
   }
-  if (changed) syncBacklogState();
+  if (changed) queue_->changed.notify_one();
 }
 
 void NativeSession::releaseBacklogForExit() {
   bool changed;
   {
-    MutexLock lock(queueMutex_);
-    changed = ring_.releaseForExit();
+    MutexLock lock(queue_->mutex);
+    changed = queue_->ring.backlogged();
+    queue_->ring.releaseForExit();
   }
-  if (changed) syncBacklogState();
+  if (changed) queue_->changed.notify_one();
 }
-
-// Parse thread
 
 void NativeSession::parseLoop() {
   parseThread_.assertCurrent();
   pthread_setname_np(pthread_self(), "ghostty-parse");
   currentEnv();
   for (;;) {
+    bool backlogChanged = false;
     bool output = false;
     bool search = false;
     bool compress = false;
     bool compressRequested = false;
-    queueMutex_.lock();
+    queue_->mutex.lock();
     for (;;) {
-      if (stopping_) {
-        queueMutex_.unlock();
+      if (queue_->ring.backlogged() != backlogDelivered_) {
+        backlogDelivered_ = queue_->ring.backlogged();
+        backlogChanged = true;
+        break;
+      }
+      if (queue_->stopping) {
+        queue_->mutex.unlock();
         return;
       }
-      if (!ring_.empty()) {
+      if (!queue_->ring.empty()) {
         output = true;
         break;
       }
-      if (searchPending_) {
+      if (queue_->searchPending) {
         search = true;
         break;
       }
-      if (compressRequested_) {
-        compressRequested_ = false;
+      if (queue_->compressRequested) {
+        queue_->compressRequested = false;
         compress = compressRequested = true;
         break;
       }
-      if (!compressDeadline_.has_value()) {
-        queueChanged_.wait(queueMutex_);
+      if (!queue_->compressDeadline.has_value()) {
+        queue_->changed.wait(queue_->mutex);
         continue;
       }
-      const Clock::time_point deadline = *compressDeadline_;
+      const Clock::time_point deadline = *queue_->compressDeadline;
       if (Clock::now() >= deadline) {
-        compressDeadline_.reset();
+        queue_->compressDeadline.reset();
         compress = true;
         break;
       }
-      queueChanged_.wait_until(queueMutex_, deadline);
+      queue_->changed.wait_until(queue_->mutex, deadline);
     }
-    queueMutex_.unlock();
+    queue_->mutex.unlock();
 
-    if (output) {
+    if (backlogChanged) {
+      upcalls::backlogChanged(owner_, backlogDelivered_);
+    } else if (output) {
       parseBatch();
     } else if (search) {
       tickSearch();
@@ -458,39 +410,32 @@ void NativeSession::parseLoop() {
 
 void NativeSession::parseBatch() {
   size_t parsed = 0;
-  bool drained = false;
   lockTerminal();
   while (parsed < kParseBatchBytes) {
-    RingFront front;
+    std::optional<RingChunk> front;
     {
-      MutexLock lock(queueMutex_);
-      if (ring_.empty()) break;
-      front = ring_.front(kParseBatchBytes - parsed);
+      MutexLock lock(queue_->mutex);
+      front = queue_->ring.front(kParseBatchBytes - parsed);
     }
-    if (front.kind == ChunkKind::Exit) {
-      {
-        MutexLock lock(queueMutex_);
-        ring_.consume(0);
-      }
-      {
-        MutexLock lock(eventMutex_);
-        events_.exitCode = front.exitCode;
-      }
-      pendingEvents_ |= ui_events::kExit;
-      continue;
+    if (!front) break;
+    if (const auto* bytes = std::get_if<ByteChunk>(&*front)) {
+      replaying_ = bytes->replay;
+      ghostty_terminal_vt_write(terminal_, bytes->data, bytes->length);
+      replaying_ = false;
+      parsed += bytes->length;
+    } else {
+      MutexLock lock(eventMutex_);
+      events_.exitCode = std::get<ExitChunk>(*front).exitCode;
+      pendingEvents_ |= abi::UI_EVENT_EXIT;
     }
-    replaying_ = front.kind == ChunkKind::Replay;
-    ghostty_terminal_vt_write(terminal_, front.data, front.length);
-    replaying_ = false;
-    parsed += front.length;
-    MutexLock lock(queueMutex_);
-    drained |= ring_.consume(front.length);
+    MutexLock lock(queue_->mutex);
+    queue_->ring.consume();
   }
   bool searchIncomplete = false;
   if (parsed > 0) {
     frameDirty_ = true;
     if (contentEventsEnabled_.load(std::memory_order_relaxed)) {
-      pendingEvents_ |= ui_events::kContent;
+      pendingEvents_ |= abi::UI_EVENT_CONTENT;
     }
     publishEncodersLocked();
     MutexLock lock(searchMutex_);
@@ -498,13 +443,12 @@ void NativeSession::parseBatch() {
       searchIncomplete = feedSearchLocked() != GHOSTTY_SEARCH_STATUS_COMPLETE;
     }
   }
-  unlockTerminal();
-
-  if (drained) syncBacklogState();
+  const auto replies = unlockTerminal();
+  if (!replies.empty()) upcalls::writePty(owner_, replies);
   if (searchIncomplete) wakeSearch();
   if (parsed > 0) {
-    MutexLock lock(queueMutex_);
-    lastOutput_ = Clock::now();
+    MutexLock lock(queue_->mutex);
+    queue_->lastOutput = Clock::now();
     resetCompressDeadline();
   }
   for (int i = 0; i < kWaiterYields && terminalWaiters_.load(std::memory_order_relaxed) > 0; i++) {
@@ -514,8 +458,8 @@ void NativeSession::parseBatch() {
 
 void NativeSession::tickSearch() {
   {
-    MutexLock lock(queueMutex_);
-    searchPending_ = false;
+    MutexLock lock(queue_->mutex);
+    queue_->searchPending = false;
   }
   for (int i = 0; i < kSearchTicksPerSlice; i++) {
     GhosttySearchStatus status = GHOSTTY_SEARCH_STATUS_COMPLETE;
@@ -526,7 +470,7 @@ void NativeSession::tickSearch() {
       ghostty_search_tick(search_, &status);
       changed = publishSearchState();
     }
-    if (changed) raiseUiEvents(ui_events::kSearch);
+    if (changed) raiseUiEvents(abi::UI_EVENT_SEARCH);
     if (status == GHOSTTY_SEARCH_STATUS_FEED_REQUIRED) {
       lockTerminal();
       {
@@ -538,9 +482,9 @@ void NativeSession::tickSearch() {
       unlockTerminal();
     }
     if (status == GHOSTTY_SEARCH_STATUS_COMPLETE) return;
-    MutexLock lock(queueMutex_);
-    if (!ring_.empty() || stopping_) {
-      searchPending_ = true;
+    MutexLock lock(queue_->mutex);
+    if (!queue_->ring.empty() || queue_->stopping) {
+      queue_->searchPending = true;
       return;
     }
   }
@@ -563,48 +507,46 @@ void NativeSession::compressStep(bool requested) {
     compressedActivity_ = activity;
     return;
   }
-  MutexLock lock(queueMutex_);
+  MutexLock lock(queue_->mutex);
   if (requested) {
-    compressRequested_ = true;
+    queue_->compressRequested = true;
   } else {
-    compressDeadline_ = Clock::now();
+    queue_->compressDeadline = Clock::now();
   }
 }
 
 void NativeSession::resetCompressDeadline() {
-  compressDeadline_ =
-      lastOutput_ + (visible_ ? Clock::duration(kVisibleIdleCompressDelay)
-                              : Clock::duration(kHiddenIdleCompressDelay));
+  const auto delay = queue_->visible ? Clock::duration(kVisibleIdleCompressDelay)
+                                     : Clock::duration(kHiddenIdleCompressDelay);
+  queue_->compressDeadline = queue_->lastOutput + delay;
 }
 
 void NativeSession::wakeSearch() {
   {
-    MutexLock lock(queueMutex_);
-    searchPending_ = true;
+    MutexLock lock(queue_->mutex);
+    queue_->searchPending = true;
   }
-  queueChanged_.notify_one();
+  queue_->changed.notify_one();
 }
 
 void NativeSession::compressScrollback() {
   {
-    MutexLock lock(queueMutex_);
-    compressRequested_ = true;
+    MutexLock lock(queue_->mutex);
+    queue_->compressRequested = true;
   }
-  queueChanged_.notify_one();
+  queue_->changed.notify_one();
 }
 
 void NativeSession::setVisible(bool visible) {
   {
-    MutexLock lock(queueMutex_);
-    if (visible_ == visible) return;
-    visible_ = visible;
-    if (!compressDeadline_.has_value()) return;
+    MutexLock lock(queue_->mutex);
+    if (queue_->visible == visible) return;
+    queue_->visible = visible;
+    if (!queue_->compressDeadline.has_value()) return;
     resetCompressDeadline();
   }
-  queueChanged_.notify_one();
+  queue_->changed.notify_one();
 }
-
-// Terminal lock and publication
 
 void NativeSession::lockTerminal() {
   terminalWaiters_.fetch_add(1, std::memory_order_relaxed);
@@ -612,18 +554,17 @@ void NativeSession::lockTerminal() {
   terminalWaiters_.fetch_sub(1, std::memory_order_relaxed);
 }
 
-void NativeSession::unlockTerminal() {
+std::string NativeSession::unlockTerminal() {
   publishLocked();
-  if (frameDirty_) {
-    frameDirty_ = false;
-    if (frameListener_ != nullptr) frameListener_->onTerminalChanged();
-  }
+  auto signal = std::exchange(frameDirty_, false) ? frameSignal_ : nullptr;
   std::string replies;
   replies.swap(pendingReplies_);
   const uint32_t events = std::exchange(pendingEvents_, 0);
   terminalMutex_.unlock();
-  if (!replies.empty()) upcalls::writePty(owner_, replies);
+  if (closed_.load(std::memory_order_acquire)) return {};
+  if (signal) signal->notify();
   if (events != 0) raiseUiEvents(events);
+  return replies;
 }
 
 void NativeSession::publishLocked() {
@@ -632,19 +573,19 @@ void NativeSession::publishLocked() {
   if (ghostty_terminal_get(terminal_, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) ==
           GHOSTTY_SUCCESS &&
       screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE) {
-    flags |= mode_flags::kAlternateScreen;
+    flags |= abi::MODE_ALTERNATE_SCREEN;
   }
   bool mouseTracking = false;
   ghostty_terminal_get(terminal_, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &mouseTracking);
-  if (mouseTracking) flags |= mode_flags::kMouseTracking;
+  if (mouseTracking) flags |= abi::MODE_MOUSE_TRACKING;
   if (modeEnabled(terminal_, GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL)) {
-    flags |= mode_flags::kMouseAlternateScroll;
+    flags |= abi::MODE_MOUSE_ALTERNATE_SCROLL;
   }
-  if (modeEnabled(terminal_, GHOSTTY_MODE_BRACKETED_PASTE)) flags |= mode_flags::kBracketedPaste;
-  if (modeEnabled(terminal_, GHOSTTY_MODE_FOCUS_EVENT)) flags |= mode_flags::kFocusEvents;
+  if (modeEnabled(terminal_, GHOSTTY_MODE_BRACKETED_PASTE)) flags |= abi::MODE_BRACKETED_PASTE;
+  if (modeEnabled(terminal_, GHOSTTY_MODE_FOCUS_EVENT)) flags |= abi::MODE_FOCUS_EVENTS;
   bool atBottom = true;
   ghostty_terminal_get(terminal_, GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &atBottom);
-  if (atBottom) flags |= mode_flags::kViewportAtBottom;
+  if (atBottom) flags |= abi::MODE_VIEWPORT_AT_BOTTOM;
   modeFlags_.store(flags, std::memory_order_release);
 
   uint16_t cursorX = 0;
@@ -672,16 +613,16 @@ void NativeSession::publishLocked() {
                         std::memory_order_release);
 
   GhosttyColorRgb background{};
-  const uint32_t effectiveBackground =
+  const GhosttyColorRgb effectiveBackground =
       ghostty_terminal_get(terminal_, GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND, &background) ==
               GHOSTTY_SUCCESS
-          ? argb(background)
-          : argb(rgb(kDefaultBackground));
+          ? background
+          : kDefaultBackground;
   if (effectiveBackground != publishedBackground_) {
     publishedBackground_ = effectiveBackground;
     MutexLock lock(eventMutex_);
     events_.background = effectiveBackground;
-    pendingEvents_ |= ui_events::kBackgroundColor;
+    pendingEvents_ |= abi::UI_EVENT_BACKGROUND_COLOR;
   }
 }
 
@@ -695,26 +636,20 @@ void NativeSession::publishEncodersLocked() {
 }
 
 void NativeSession::raiseUiEvents(uint32_t events) {
+  if (closed_.load(std::memory_order_acquire)) return;
   pendingUiEvents_.fetch_or(events, std::memory_order_acq_rel);
   if (!uiDispatchScheduled_.exchange(true, std::memory_order_acq_rel)) upcalls::uiEvents(owner_);
 }
 
-void NativeSession::setFrameListener(FrameListener* listener) {
+void NativeSession::setFrameSignal(std::shared_ptr<FrameSignal> signal) {
+  const bool attached = signal != nullptr;
   lockTerminal();
-  frameListener_ = listener;
+  frameSignal_ = std::move(signal);
+  syncSnapshotPending_ = attached && syncHoldStartedNs_.has_value();
   renderFullDirtyPending_ = true;
-  frameDirty_ = listener != nullptr;
-  if (listener != nullptr && syncHold_.active) {
-    MutexLock lock(renderStateMutex_);
-    const GhosttyRenderStateDirty full = GHOSTTY_RENDER_STATE_DIRTY_FULL;
-    ghostty_render_state_set(renderState_, GHOSTTY_RENDER_STATE_OPT_DIRTY, &full);
-    ghostty_render_state_update(renderState_, terminal_);
-  }
-  unlockTerminal();
-  if (listener == nullptr) setVisible(false);
+  terminalMutex_.unlock();
+  if (!attached) setVisible(false);
 }
-
-// Terminal callbacks; they run inside ghostty calls made with terminalMutex_ held.
 
 NO_THREAD_SAFETY_ANALYSIS void NativeSession::onWritePty(GhosttyTerminal, void* userdata,
                                                          const uint8_t* data, size_t length) {
@@ -726,7 +661,7 @@ NO_THREAD_SAFETY_ANALYSIS void NativeSession::onWritePty(GhosttyTerminal, void* 
 NO_THREAD_SAFETY_ANALYSIS void NativeSession::onBell(GhosttyTerminal, void* userdata) {
   auto* session = static_cast<NativeSession*>(userdata);
   if (session->replaying_) return;
-  session->pendingEvents_ |= ui_events::kBell;
+  session->pendingEvents_ |= abi::UI_EVENT_BELL;
 }
 
 GhosttyString NativeSession::onXtversion(GhosttyTerminal, void* userdata) {
@@ -742,7 +677,7 @@ NO_THREAD_SAFETY_ANALYSIS void NativeSession::onTitleChanged(GhosttyTerminal ter
     MutexLock lock(session->eventMutex_);
     session->events_.title.assign(stringView(title));
   }
-  session->pendingEvents_ |= ui_events::kTitle;
+  session->pendingEvents_ |= abi::UI_EVENT_TITLE;
 }
 
 NO_THREAD_SAFETY_ANALYSIS void NativeSession::onPwdChanged(GhosttyTerminal terminal,
@@ -754,7 +689,7 @@ NO_THREAD_SAFETY_ANALYSIS void NativeSession::onPwdChanged(GhosttyTerminal termi
     MutexLock lock(session->eventMutex_);
     session->events_.workingDirectory.assign(stringView(pwd));
   }
-  session->pendingEvents_ |= ui_events::kWorkingDirectory;
+  session->pendingEvents_ |= abi::UI_EVENT_WORKING_DIRECTORY;
 }
 
 NO_THREAD_SAFETY_ANALYSIS bool NativeSession::onSize(GhosttyTerminal terminal, void* userdata,
@@ -775,8 +710,6 @@ NO_THREAD_SAFETY_ANALYSIS bool NativeSession::onColorScheme(GhosttyTerminal, voi
   return true;
 }
 
-// ghostty's own replies (termio/stream_handler.zig): DA1 "CSI ? 62 ; 22 c",
-// DA2 "CSI > 1 ; 10 ; 0 c".
 bool NativeSession::onDeviceAttributes(GhosttyTerminal, void*, GhosttyDeviceAttributes* out) {
   out->primary.conformance_level = GHOSTTY_DA_CONFORMANCE_VT220;
   out->primary.features[0] = GHOSTTY_DA_FEATURE_ANSI_COLOR;
@@ -806,7 +739,7 @@ NO_THREAD_SAFETY_ANALYSIS void NativeSession::onClipboardWrite(GhosttyTerminal, 
     MutexLock lock(session->eventMutex_);
     session->events_.clipboardWrite = std::move(text);
   }
-  session->pendingEvents_ |= ui_events::kClipboardWrite;
+  session->pendingEvents_ |= abi::UI_EVENT_CLIPBOARD_WRITE;
   GhosttyClipboardWriteReply reply{};
   reply.size = sizeof(reply);
   reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
@@ -816,7 +749,7 @@ NO_THREAD_SAFETY_ANALYSIS void NativeSession::onClipboardWrite(GhosttyTerminal, 
 NO_THREAD_SAFETY_ANALYSIS void NativeSession::onClipboardRead(GhosttyTerminal, void* userdata,
                                                               const GhosttyClipboardRead* read) {
   auto* session = static_cast<NativeSession*>(userdata);
-  if (session->replaying_) return;
+  if (session->replaying_ || session->closed_.load(std::memory_order_acquire)) return;
   GhosttyClipboardReadReply reply{};
   reply.size = sizeof(reply);
   reply.result = GHOSTTY_CLIPBOARD_READ_RESULT_SUCCESS;
@@ -838,9 +771,15 @@ NO_THREAD_SAFETY_ANALYSIS void NativeSession::onClipboardRead(GhosttyTerminal, v
   std::optional<std::string> text;
   GhosttyClipboardContent content{};
   if (textMime != nullptr) {
-    text = upcalls::clipboardRead(session->owner_, read->granted);
+    if (!read->granted) {
+      const auto policy = session->clipboardReadPolicy_.load();
+      if (policy == abi::CLIPBOARD_READ_ASK) {
+        session->pendingEvents_ |= abi::UI_EVENT_CLIPBOARD_READ_PROMPT;
+      }
+      if (policy != abi::CLIPBOARD_READ_ALLOW) return;
+    }
+    text = upcalls::clipboardRead(session->owner_);
     if (!text.has_value()) return;
-    reply.remember = true;
     if (!text->empty()) {
       content.mime = *textMime;
       content.data = ghosttyString(*text);
@@ -861,7 +800,7 @@ NO_THREAD_SAFETY_ANALYSIS void NativeSession::onDesktopNotification(
     session->events_.notifications.push_back(
         {std::string(stringView(notification->title)), std::string(stringView(notification->body))});
   }
-  session->pendingEvents_ |= ui_events::kNotification;
+  session->pendingEvents_ |= abi::UI_EVENT_NOTIFICATION;
 }
 
 NO_THREAD_SAFETY_ANALYSIS void NativeSession::onProgressReport(
@@ -874,25 +813,24 @@ NO_THREAD_SAFETY_ANALYSIS void NativeSession::onProgressReport(
                            ? std::optional<uint8_t>(static_cast<uint8_t>(report->progress))
                            : std::nullopt};
   }
-  session->pendingEvents_ |= ui_events::kProgress;
+  session->pendingEvents_ |= abi::UI_EVENT_PROGRESS;
 }
 
-NO_THREAD_SAFETY_ANALYSIS void NativeSession::onRenderHold(GhosttyTerminal terminal,
+NO_THREAD_SAFETY_ANALYSIS void NativeSession::onRenderHold(GhosttyTerminal,
                                                            void* userdata, bool held) {
   auto* session = static_cast<NativeSession*>(userdata);
   if (held) {
-    if (session->frameListener_ != nullptr) {
+    if (session->frameSignal_ != nullptr) {
       MutexLock lock(session->renderStateMutex_);
-      ghostty_render_state_update(session->renderState_, terminal);
+      session->beginRenderStateUpdateLocked();
+      ghostty_render_state_end_update(session->renderState_);
     }
-    session->syncHold_ = {true, monotonicNs()};
+    session->syncHoldStartedNs_ = monotonicNs();
   } else {
-    session->syncHold_ = {false, 0};
+    session->syncHoldStartedNs_.reset();
   }
   session->frameDirty_ = true;
 }
-
-// UI thread: input encoding
 
 NativeSession::EncoderSet& NativeSession::frontEncoders() {
   if (encoderLatest_.load(std::memory_order_acquire) & kEncoderFresh) {
@@ -929,7 +867,6 @@ CursorViewport NativeSession::cursorViewport() const {
 bool NativeSession::encodeKey(const KeyInput& input, std::string& out) {
   EncoderSet& encoders = frontEncoders();
   const GhosttyMods mods = mapMods(input.androidMetaState);
-  // Android reports Enter, Tab and Backspace as C0 text, which the encoder must not get.
   std::string_view utf8 = input.utf8;
   if (std::any_of(utf8.begin(), utf8.end(),
                   [](char c) { return static_cast<uint8_t>(c) < 0x20 || c == 0x7F; })) {
@@ -993,7 +930,7 @@ bool NativeSession::encodeMouse(const MouseInput& input, std::string& out) {
 
 bool NativeSession::encodeFocus(bool gained, std::string& out) {
   out.clear();
-  if ((modeFlags() & mode_flags::kFocusEvents) == 0) return false;
+  if ((modeFlags() & abi::MODE_FOCUS_EVENTS) == 0) return false;
   uint8_t buffer[16];
   size_t written = 0;
   if (ghostty_focus_encode(gained ? GHOSTTY_FOCUS_GAINED : GHOSTTY_FOCUS_LOST, buffer,
@@ -1004,37 +941,40 @@ bool NativeSession::encodeFocus(bool gained, std::string& out) {
   return !out.empty();
 }
 
-// UI thread: terminal operations
-
-void NativeSession::resize(uint16_t columns, uint16_t rows, uint32_t cellWidthPx,
+std::string NativeSession::resize(uint16_t columns, uint16_t rows, uint32_t cellWidthPx,
                            uint32_t cellHeightPx) {
   lockTerminal();
   ghostty_terminal_resize(terminal_, columns, rows, cellWidthPx, cellHeightPx);
   cellWidthPx_ = cellWidthPx;
   cellHeightPx_ = cellHeightPx;
   frameDirty_ = true;
-  unlockTerminal();
+  auto replies = unlockTerminal();
   uiColumns_ = columns;
   uiRows_ = rows;
   uiCellWidthPx_ = cellWidthPx;
   uiCellHeightPx_ = cellHeightPx;
   applyMouseGeometry(encoderSets_[encoderFront_].mouse);
+  return replies;
 }
 
 void NativeSession::scrollViewport(int32_t deltaRows) {
-  if (deltaRows == 0) return;
   lockTerminal();
+  scrollViewportLocked(deltaRows);
+  unlockTerminal();
+}
+
+void NativeSession::scrollViewportLocked(int32_t deltaRows) {
+  if (deltaRows == 0) return;
   GhosttyTerminalScrollViewport behavior{};
   behavior.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
   behavior.value.delta = deltaRows;
   ghostty_terminal_scroll_viewport(terminal_, behavior);
   viewportJumpGeneration_++;
   frameDirty_ = true;
-  unlockTerminal();
 }
 
 void NativeSession::scrollToBottom() {
-  if ((modeFlags() & mode_flags::kViewportAtBottom) != 0) return;
+  if ((modeFlags() & abi::MODE_VIEWPORT_AT_BOTTOM) != 0) return;
   lockTerminal();
   GhosttyTerminalScrollViewport behavior{};
   behavior.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
@@ -1089,7 +1029,7 @@ std::optional<NativeSession::ViewportPoint> NativeSession::viewportPoint(
   }
   const int64_t row = static_cast<int64_t>(coordinate.y) - *topScreenRow;
   return ViewportPoint{coordinate.x,
-                       static_cast<int32_t>(std::clamp<int64_t>(row, INT32_MIN / 2, INT32_MAX / 2))};
+                       static_cast<int32_t>(std::clamp<int64_t>(row, INT32_MIN, INT32_MAX))};
 }
 
 bool NativeSession::installSelection(const GhosttySelection& selection) {
@@ -1102,55 +1042,132 @@ bool NativeSession::installSelection(const GhosttySelection& selection) {
   return true;
 }
 
-bool NativeSession::selectWord(uint16_t col, int32_t row) {
-  lockTerminal();
-  auto options = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectWordOptions);
-  GhosttySelection selection{};
-  const bool selected =
-      gridRef(col, row, options.ref) &&
-      ghostty_terminal_select_word(terminal_, &options, &selection) == GHOSTTY_SUCCESS &&
-      installSelection(selection);
-  unlockTerminal();
-  return selected;
+bool NativeSession::trackAnchor(const GhosttyGridRef& ref, GhosttyTrackedGridRef& anchor) {
+  GhosttyPoint point{};
+  point.tag = GHOSTTY_POINT_TAG_SCREEN;
+  return ghostty_terminal_point_from_grid_ref(terminal_, &ref, point.tag, &point.value.coordinate) ==
+             GHOSTTY_SUCCESS &&
+         ghostty_terminal_grid_ref_track(terminal_, point, &anchor) == GHOSTTY_SUCCESS;
 }
 
-bool NativeSession::selectLine(uint16_t col, int32_t row) {
+void NativeSession::releaseAnchors() {
+  ghostty_tracked_grid_ref_free(std::exchange(dragAnchor_, nullptr));
+  ghostty_tracked_grid_ref_free(std::exchange(wordEnd_, nullptr));
+}
+
+std::optional<SelectionRange> NativeSession::selectWord(uint16_t col, int32_t row, bool drag) {
   lockTerminal();
+  releaseAnchors();
+  auto options = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectWordOptions);
+  GhosttySelection selection{};
+  std::optional<SelectionRange> range;
+  if (gridRef(col, row, options.ref) &&
+      ghostty_terminal_select_word(terminal_, &options, &selection) == GHOSTTY_SUCCESS) {
+    const auto text = formatText(&selection);
+    GhosttySelection ordered{};
+    if (text && text->find_first_not_of(" \t\r\n") != std::string::npos &&
+        installSelection(selection) &&
+        (!drag || (orderedSelection(ordered) && trackAnchor(ordered.start, dragAnchor_) &&
+                   trackAnchor(ordered.end, wordEnd_)))) {
+      range = selectionRangeLocked();
+    }
+  }
+  if (!range) clearSelectionLocked();
+  unlockTerminal();
+  return range;
+}
+
+std::optional<SelectionRange> NativeSession::selectLine(uint16_t col, int32_t row) {
+  lockTerminal();
+  releaseAnchors();
   auto options = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectLineOptions);
   GhosttySelection selection{};
   const bool selected =
       gridRef(col, row, options.ref) &&
       ghostty_terminal_select_line(terminal_, &options, &selection) == GHOSTTY_SUCCESS &&
       installSelection(selection);
+  auto range = selected ? selectionRangeLocked() : std::nullopt;
   unlockTerminal();
-  return selected;
+  return range;
 }
 
-bool NativeSession::selectAll() {
+std::optional<SelectionRange> NativeSession::selectAll() {
   lockTerminal();
+  releaseAnchors();
   GhosttySelection selection{};
   const bool selected = ghostty_terminal_select_all(terminal_, &selection) == GHOSTTY_SUCCESS &&
                         installSelection(selection);
+  auto range = selected ? selectionRangeLocked() : std::nullopt;
   unlockTerminal();
-  return selected;
+  return range;
 }
 
-bool NativeSession::setSelection(uint16_t anchorCol, int32_t anchorRow, uint16_t col,
-                                 int32_t row) {
+std::optional<SelectionRange> NativeSession::beginSelectionDrag(bool moveStart) {
+  lockTerminal();
+  releaseAnchors();
+  GhosttySelection ordered{};
+  const bool tracked = orderedSelection(ordered) &&
+                       trackAnchor(moveStart ? ordered.end : ordered.start, dragAnchor_);
+  auto range = tracked ? selectionRangeLocked() : std::nullopt;
+  if (!range) releaseAnchors();
+  unlockTerminal();
+  return range;
+}
+
+bool NativeSession::beginCellSelectionDrag(uint16_t col, int32_t row) {
+  lockTerminal();
+  releaseAnchors();
+  GhosttyGridRef ref{};
+  const bool tracked = gridRef(col, row, ref) && trackAnchor(ref, dragAnchor_);
+  unlockTerminal();
+  return tracked;
+}
+
+std::optional<SelectionRange> NativeSession::extendSelectionDrag(uint16_t col, int32_t row,
+                                                                int32_t scrollRows) {
   lockTerminal();
   GhosttySelection selection{};
-  selection.rectangle = false;
-  const bool selected = gridRef(anchorCol, anchorRow, selection.start) &&
-                        gridRef(col, row, selection.end) && installSelection(selection);
+  if (dragAnchor_) {
+    scrollViewportLocked(scrollRows);
+    bool valid = ghostty_tracked_grid_ref_snapshot(dragAnchor_, &selection.start) == GHOSTTY_SUCCESS &&
+                 gridRef(col, row, selection.end);
+    if (valid && wordEnd_) {
+      GhosttySelection ordered{};
+      valid = ghostty_terminal_selection_ordered(terminal_, &selection, GHOSTTY_SELECTION_ORDER_FORWARD,
+                                                  &ordered) == GHOSTTY_SUCCESS;
+      if (valid && !sameRef(ordered.start, selection.start)) {
+        valid = ghostty_tracked_grid_ref_snapshot(wordEnd_, &selection.start) == GHOSTTY_SUCCESS;
+      }
+    }
+    if (!valid) {
+      clearSelectionLocked();
+    } else {
+      GhosttySelection current{};
+      if (!sameRef(selection.start, selection.end) || orderedSelection(current)) {
+        installSelection(selection);
+      }
+    }
+  }
+  auto range = selectionRangeLocked();
   unlockTerminal();
-  return selected;
+  return range;
+}
+
+void NativeSession::endSelectionDrag() {
+  MutexLock lock(terminalMutex_);
+  releaseAnchors();
+}
+
+void NativeSession::clearSelectionLocked() {
+  releaseAnchors();
+  ghostty_terminal_set(terminal_, GHOSTTY_TERMINAL_OPT_SELECTION, nullptr);
+  renderFullDirtyPending_ = true;
+  frameDirty_ = true;
 }
 
 void NativeSession::clearSelection() {
   lockTerminal();
-  ghostty_terminal_set(terminal_, GHOSTTY_TERMINAL_OPT_SELECTION, nullptr);
-  renderFullDirtyPending_ = true;
-  frameDirty_ = true;
+  clearSelectionLocked();
   unlockTerminal();
 }
 
@@ -1187,24 +1204,27 @@ std::optional<std::string> NativeSession::selectionText() {
   return text;
 }
 
-std::optional<SelectionRange> NativeSession::selectionRange() {
-  lockTerminal();
-  std::optional<SelectionRange> range;
+bool NativeSession::orderedSelection(GhosttySelection& ordered) {
   GhosttySelection selection{};
+  return ghostty_terminal_get(terminal_, GHOSTTY_TERMINAL_DATA_SELECTION, &selection) ==
+             GHOSTTY_SUCCESS &&
+         ghostty_terminal_selection_ordered(terminal_, &selection, GHOSTTY_SELECTION_ORDER_FORWARD,
+                                             &ordered) == GHOSTTY_SUCCESS;
+}
+
+std::optional<SelectionRange> NativeSession::selectionRangeLocked() {
   GhosttySelection ordered{};
-  if (ghostty_terminal_get(terminal_, GHOSTTY_TERMINAL_DATA_SELECTION, &selection) ==
-          GHOSTTY_SUCCESS &&
-      ghostty_terminal_selection_ordered(terminal_, &selection, GHOSTTY_SELECTION_ORDER_FORWARD,
-                                         &ordered) == GHOSTTY_SUCCESS) {
-    std::optional<int64_t> top;
-    const std::optional<ViewportPoint> start = viewportPoint(ordered.start, top);
-    const std::optional<ViewportPoint> end = viewportPoint(ordered.end, top);
-    if (start.has_value() && end.has_value()) {
-      range = SelectionRange{start->col, start->row, end->col, end->row};
-    }
-  }
-  unlockTerminal();
-  return range;
+  if (!orderedSelection(ordered)) return std::nullopt;
+  std::optional<int64_t> top;
+  const auto start = viewportPoint(ordered.start, top);
+  const auto end = viewportPoint(ordered.end, top);
+  if (!start || !end) return std::nullopt;
+  return SelectionRange{start->col, start->row, end->col, end->row};
+}
+
+std::optional<SelectionRange> NativeSession::selectionRange() {
+  MutexLock lock(terminalMutex_);
+  return selectionRangeLocked();
 }
 
 std::optional<std::string> NativeSession::hyperlinkAt(uint16_t col, int32_t row) {
@@ -1264,37 +1284,34 @@ std::string NativeSession::transcriptText() {
   return std::move(text).value_or(std::string());
 }
 
-std::string NativeSession::encodePaste(std::string_view text, bool fromClipboard) {
+std::string NativeSession::encodePaste(std::string_view text, GhosttyPasteSource source) {
   static constexpr std::string_view kTextPlain = "text/plain";
   const GhosttyString mime = ghosttyString(kTextPlain);
   auto paste = GHOSTTY_INIT_SIZED(GhosttyPaste);
   paste.location = GHOSTTY_CLIPBOARD_LOCATION_STANDARD;
-  paste.source = fromClipboard ? GHOSTTY_PASTE_SOURCE_CLIPBOARD : GHOSTTY_PASTE_SOURCE_TEXT;
+  paste.source = source;
   paste.mimes = &mime;
   paste.mimes_len = 1;
   paste.reader.read = &pasteRead;
   paste.reader.userdata = &text;
   paste.allow_unsafe = true;
 
-  std::string out;
   lockTerminal();
   bool written = false;
-  if (ghostty_terminal_paste(terminal_, &paste, &written) == GHOSTTY_SUCCESS && written) {
-    out.swap(pendingReplies_);
-  }
-  pendingReplies_.clear();
-  unlockTerminal();
-  return out;
+  const auto result = ghostty_terminal_paste(terminal_, &paste, &written);
+  auto replies = unlockTerminal();
+  if (result != GHOSTTY_SUCCESS || !written) return {};
+  return replies;
 }
 
 void NativeSession::setTheme(const SessionTheme& theme) {
   lockTerminal();
-  const GhosttyColorRgb foreground = rgb(theme.foreground.value_or(kDefaultForeground));
-  const GhosttyColorRgb background = rgb(theme.background.value_or(kDefaultBackground));
+  const GhosttyColorRgb foreground = theme.foreground.value_or(kDefaultForeground);
+  const GhosttyColorRgb background = theme.background.value_or(kDefaultBackground);
   ghostty_terminal_set(terminal_, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &foreground);
   ghostty_terminal_set(terminal_, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &background);
   if (theme.cursor.has_value()) {
-    const GhosttyColorRgb cursor = rgb(*theme.cursor);
+    const GhosttyColorRgb cursor = *theme.cursor;
     ghostty_terminal_set(terminal_, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &cursor);
   } else {
     ghostty_terminal_set(terminal_, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, nullptr);
@@ -1305,7 +1322,7 @@ void NativeSession::setTheme(const SessionTheme& theme) {
     GhosttyColorRgb palette[256];
     ghostty_color_palette_default(palette);
     for (size_t i = 0; i < theme.palette.size(); i++) {
-      if (theme.palette[i].has_value()) palette[i] = rgb(*theme.palette[i]);
+      if (theme.palette[i].has_value()) palette[i] = *theme.palette[i];
     }
     ghostty_terminal_set(terminal_, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, palette);
   } else {
@@ -1371,11 +1388,9 @@ std::optional<std::vector<uint8_t>> NativeSession::encodeSnapshot() {
   return snapshot;
 }
 
-// Search
-
 GhosttySearchStatus NativeSession::feedSearchLocked() {
   ghostty_search_feed(search_);
-  if (publishSearchState()) pendingEvents_ |= ui_events::kSearch;
+  if (publishSearchState()) pendingEvents_ |= abi::UI_EVENT_SEARCH;
   GhosttySearchStatus status = GHOSTTY_SEARCH_STATUS_COMPLETE;
   ghostty_search_get(search_, GHOSTTY_SEARCH_DATA_STATUS, &status);
   return status;
@@ -1400,23 +1415,15 @@ bool NativeSession::publishSearchState() {
   return true;
 }
 
-void NativeSession::setSearchNeedle(std::optional<std::string_view> needle) {
+void NativeSession::setSearchNeedle(std::string_view needle) {
   bool incomplete = false;
   lockTerminal();
   {
     MutexLock lock(searchMutex_);
-    if (!needle.has_value()) {
-      ghostty_search_free(search_);
-      search_ = nullptr;
-      searchHasNeedle_ = false;
-      MutexLock eventLock(eventMutex_);
-      events_.search = {0, std::nullopt, true};
-      pendingEvents_ |= ui_events::kSearch;
-    } else if (search_ != nullptr ||
-               ghostty_search_new(nullptr, &search_, terminal_) == GHOSTTY_SUCCESS) {
-      const GhosttyString value = ghosttyString(*needle);
+    if (search_ != nullptr || ghostty_search_new(nullptr, &search_, terminal_) == GHOSTTY_SUCCESS) {
+      const GhosttyString value = ghosttyString(needle);
       ghostty_search_set(search_, GHOSTTY_SEARCH_OPT_NEEDLE, &value);
-      searchHasNeedle_ = !needle->empty();
+      searchHasNeedle_ = !needle.empty();
       incomplete = feedSearchLocked() != GHOSTTY_SEARCH_STATUS_COMPLETE;
     } else {
       search_ = nullptr;
@@ -1427,6 +1434,20 @@ void NativeSession::setSearchNeedle(std::optional<std::string_view> needle) {
   if (incomplete) wakeSearch();
 }
 
+void NativeSession::closeSearch() {
+  lockTerminal();
+  {
+    MutexLock lock(searchMutex_);
+    ghostty_search_free(search_);
+    search_ = nullptr;
+    searchHasNeedle_ = false;
+    MutexLock eventLock(eventMutex_);
+    events_.search = {0, std::nullopt, true};
+  }
+  frameDirty_ = true;
+  unlockTerminal();
+}
+
 void NativeSession::selectSearchMatch(bool next) {
   lockTerminal();
   {
@@ -1435,7 +1456,7 @@ void NativeSession::selectSearchMatch(bool next) {
         (next ? ghostty_search_select_next(search_) : ghostty_search_select_prev(search_)) ==
             GHOSTTY_SUCCESS &&
         publishSearchState()) {
-      pendingEvents_ |= ui_events::kSearch;
+      pendingEvents_ |= abi::UI_EVENT_SEARCH;
     }
   }
   viewportJumpGeneration_++;
@@ -1447,8 +1468,6 @@ SearchState NativeSession::searchState() const {
   MutexLock lock(eventMutex_);
   return events_.search;
 }
-
-// UI events
 
 uint32_t NativeSession::takeUiEvents() {
   uiDispatchScheduled_.store(false, std::memory_order_release);
@@ -1470,7 +1489,7 @@ std::optional<ProgressState> NativeSession::progress() const {
   return events_.progress;
 }
 
-uint32_t NativeSession::effectiveBackgroundColor() const {
+GhosttyColorRgb NativeSession::effectiveBackgroundColor() const {
   MutexLock lock(eventMutex_);
   return events_.background;
 }
@@ -1501,57 +1520,7 @@ void NativeSession::setClipboardWriteEnabled(bool enabled) {
   clipboardWriteEnabled_.store(enabled, std::memory_order_relaxed);
 }
 
-// FrameAccess
-
-NO_THREAD_SAFETY_ANALYSIS FrameAccess::FrameAccess(NativeSession& session) : session_(session) {
-  session_.lockTerminal();
-}
-
-NO_THREAD_SAFETY_ANALYSIS FrameAccess::~FrameAccess() {
-  if (held_) session_.unlockTerminal();
-}
-
-NO_THREAD_SAFETY_ANALYSIS void FrameAccess::release() {
-  session_.unlockTerminal();
-  held_ = false;
-}
-
-NO_THREAD_SAFETY_ANALYSIS GhosttyTerminal FrameAccess::terminal() const {
-  return session_.terminal_;
-}
-
-NO_THREAD_SAFETY_ANALYSIS SyncHold FrameAccess::syncHold() const { return session_.syncHold_; }
-
-NO_THREAD_SAFETY_ANALYSIS void FrameAccess::endSyncHold() {
-  GhosttyTerminalModeConfig mode{};
-  mode.mode = GHOSTTY_MODE_SYNCHRONIZED_OUTPUT;
-  mode.value = false;
-  ghostty_terminal_set(session_.terminal_, GHOSTTY_TERMINAL_OPT_MODE, &mode);
-  session_.syncHold_ = {false, 0};
-}
-
-NO_THREAD_SAFETY_ANALYSIS void FrameAccess::scrollViewport(int32_t deltaRows) {
-  if (deltaRows == 0) return;
-  GhosttyTerminalScrollViewport behavior{};
-  behavior.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
-  behavior.value.delta = deltaRows;
-  ghostty_terminal_scroll_viewport(session_.terminal_, behavior);
-}
-
-NO_THREAD_SAFETY_ANALYSIS uint64_t FrameAccess::viewportJumpGeneration() const {
-  return session_.viewportJumpGeneration_;
-}
-
-NO_THREAD_SAFETY_ANALYSIS void FrameAccess::updateRenderState(RenderStateAccess&) {
-  if (session_.renderFullDirtyPending_) {
-    const GhosttyRenderStateDirty full = GHOSTTY_RENDER_STATE_DIRTY_FULL;
-    ghostty_render_state_set(session_.renderState_, GHOSTTY_RENDER_STATE_OPT_DIRTY, &full);
-    session_.renderFullDirtyPending_ = false;
-  }
-  ghostty_render_state_begin_update(session_.renderState_, session_.terminal_);
-}
-
-NO_THREAD_SAFETY_ANALYSIS void FrameAccess::collectSearchHighlights(
+void NativeSession::collectSearchHighlightsLocked(
     std::vector<SearchHighlight>& out) {
   out.clear();
   std::vector<GhosttySelection> matches;
@@ -1559,25 +1528,25 @@ NO_THREAD_SAFETY_ANALYSIS void FrameAccess::collectSearchHighlights(
   bool hasSelected;
   GhosttySearchStatus status;
   {
-    MutexLock lock(session_.searchMutex_);
-    if (session_.search_ == nullptr || !session_.searchHasNeedle_) return;
-    status = session_.feedSearchLocked();
+    MutexLock lock(searchMutex_);
+    if (search_ == nullptr || !searchHasNeedle_) return;
+    status = feedSearchLocked();
     GhosttySelectionBuffer buffer{nullptr, 0, 0};
     GhosttyResult result =
-        ghostty_search_get(session_.search_, GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buffer);
+        ghostty_search_get(search_, GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buffer);
     if (result == GHOSTTY_OUT_OF_SPACE) {
       matches.resize(buffer.len);
       buffer = {matches.data(), matches.size(), 0};
       result =
-          ghostty_search_get(session_.search_, GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buffer);
+          ghostty_search_get(search_, GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buffer);
     }
     matches.resize(result == GHOSTTY_SUCCESS ? buffer.len : 0);
-    hasSelected = ghostty_search_get(session_.search_, GHOSTTY_SEARCH_DATA_SELECTED_MATCH,
+    hasSelected = ghostty_search_get(search_, GHOSTTY_SEARCH_DATA_SELECTED_MATCH,
                                      &selected) == GHOSTTY_SUCCESS;
   }
-  if (status != GHOSTTY_SEARCH_STATUS_COMPLETE) session_.wakeSearch();
+  if (status != GHOSTTY_SEARCH_STATUS_COMPLETE) wakeSearch();
 
-  GhosttyTerminal terminal = session_.terminal_;
+  GhosttyTerminal terminal = terminal_;
   uint16_t columns = 0;
   uint16_t rows = 0;
   ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_COLS, &columns);
@@ -1589,8 +1558,8 @@ NO_THREAD_SAFETY_ANALYSIS void FrameAccess::collectSearchHighlights(
                                            &ordered) != GHOSTTY_SUCCESS) {
       ordered = match;
     }
-    const auto start = session_.viewportPoint(ordered.start, top);
-    const auto end = session_.viewportPoint(ordered.end, top);
+    const auto start = viewportPoint(ordered.start, top);
+    const auto end = viewportPoint(ordered.end, top);
     if (!start.has_value() || !end.has_value() || end->row < -1 || start->row > rows) continue;
     const bool isSelected =
         hasSelected && sameRef(match.start, selected.start) && sameRef(match.end, selected.end);
@@ -1605,27 +1574,4 @@ NO_THREAD_SAFETY_ANALYSIS void FrameAccess::collectSearchHighlights(
   }
 }
 
-NO_THREAD_SAFETY_ANALYSIS SelectionColors FrameAccess::selectionColors() const {
-  return session_.selectionColors_;
 }
-
-// RenderStateAccess
-
-NO_THREAD_SAFETY_ANALYSIS RenderStateAccess::RenderStateAccess(NativeSession& session)
-    : session_(session) {
-  session_.renderStateMutex_.lock();
-}
-
-NO_THREAD_SAFETY_ANALYSIS RenderStateAccess::~RenderStateAccess() {
-  session_.renderStateMutex_.unlock();
-}
-
-NO_THREAD_SAFETY_ANALYSIS GhosttyRenderState RenderStateAccess::state() const {
-  return session_.renderState_;
-}
-
-NO_THREAD_SAFETY_ANALYSIS void RenderStateAccess::finishUpdate() {
-  ghostty_render_state_end_update(session_.renderState_);
-}
-
-}  // namespace ghostty_android

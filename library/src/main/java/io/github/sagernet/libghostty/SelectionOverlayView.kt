@@ -32,8 +32,7 @@ internal class SelectionOverlayView(
     private var endVisible = false
     private val handleSlopPx = (HANDLE_SLOP_DP * resources.displayMetrics.density).toInt()
 
-    // [startColumn, startRow, endColumn, endRow] of the selection last shown.
-    var range: IntArray? = null
+    var range: SelectionRange? = null
         private set
 
     private var actionMode: ActionMode? = null
@@ -58,7 +57,7 @@ internal class SelectionOverlayView(
         get() = actionMode != null
 
     // Re-reads the selection and moves the handles and the menu with it.
-    fun refresh(range: IntArray?) {
+    fun refresh(range: SelectionRange?) {
         this.range = range
         val layout = terminalView.gridLayout
         if (range == null || layout == null) {
@@ -67,7 +66,7 @@ internal class SelectionOverlayView(
             visibility = GONE
             return
         }
-        val (startColumn, startRow, endColumn, endRow) = range.toList()
+        val (startColumn, startRow, endColumn, endRow) = range
         startVisible = startRow in 0 until layout.rows && startHandle != null
         endVisible = endRow in 0 until layout.rows && endHandle != null
         if (startVisible) {
@@ -169,15 +168,15 @@ internal class SelectionOverlayView(
         mode.finish()
     }
 
-    fun selectionAnchor(layout: TerminalGridLayout, range: IntArray): Rect {
-        val firstRow = range[1].coerceIn(0, layout.rows - 1)
-        val lastRow = range[3].coerceIn(0, layout.rows - 1)
+    fun selectionAnchor(layout: TerminalGridLayout, range: SelectionRange): Rect {
+        val firstRow = range.startRow.coerceIn(0, layout.rows - 1)
+        val lastRow = range.endRow.coerceIn(0, layout.rows - 1)
         val top = terminalView.cellRect(0, firstRow)
         val bottom = terminalView.cellRect(layout.columns - 1, lastRow)
         val rect = Rect(top.left.toInt(), top.top.toInt(), bottom.right.toInt(), bottom.bottom.toInt())
-        if (range[1] == range[3]) {
-            rect.left = terminalView.cellRect(range[0], firstRow).left.toInt()
-            rect.right = terminalView.cellRect(range[2], lastRow).right.toInt()
+        if (range.startRow == range.endRow) {
+            rect.left = terminalView.cellRect(range.startColumn, firstRow).left.toInt()
+            rect.right = terminalView.cellRect(range.endColumn, lastRow).right.toInt()
         }
         if (startVisible) rect.union(startBounds)
         if (endVisible) rect.union(endBounds)

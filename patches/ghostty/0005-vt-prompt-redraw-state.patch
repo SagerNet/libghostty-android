@@ -1,8 +1,8 @@
 diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
-index fd7ace0b9..9b488b1b6 100644
+index fd7ace0..c47efd4 100644
 --- a/include/ghostty/vt/terminal.h
 +++ b/include/ghostty/vt/terminal.h
-@@ -446,6 +446,92 @@ typedef struct {
+@@ -446,6 +446,79 @@ typedef struct {
    uint64_t len;
  } GhosttyTerminalScrollbar;
  
@@ -45,30 +45,17 @@ index fd7ace0b9..9b488b1b6 100644
 + * same way it keeps it during a render hold. Only an erase that removed
 + * something visible starts a wait.
 + *
-+ * The terminal has no clock, so it never stops waiting on its own. The
-+ * renderer bounds the wait, and calls ghostty_terminal_prompt_redraw_end()
-+ * when it stops waiting for any reason. A typical policy:
++ * The wait ends when the shell restores the expected input, starts a
++ * command (OSC 133 C), switches screens or resets the terminal. Use
++ * ghostty_terminal_prompt_redraw_end() to cancel an unfinished wait.
 + *
-+ *   - Keep the last frame for at most a fixed time (e.g. 500 ms) from the
-+ *     first frame kept. Resizes that keep arriving restart the terminal's
-+ *     wait but should not extend this deadline.
-+ *   - In the INPUT state, stop waiting once `current_input_cells` is at
-+ *     least `expected_input_cells`, or after a short grace (e.g. 50 ms)
-+ *     since the INPUT state was first seen, since a shell may draw less
-+ *     input than before.
-+ *   - In the INPUT_ONLY state, stop waiting once `current_input_cells` is
-+ *     at least `expected_input_cells`.
-+ *   - Restart the grace whenever `generation` changes: a resize and the
-+ *     shell's OSC 133 B can both happen between two frames, so a new
-+ *     erase can be visible only as a new generation.
-+ *
-+ * OSC 133 C (a command started) and a full reset end the wait.
-+ *
-+ * Read with ghostty_terminal_get() and GHOSTTY_TERMINAL_DATA_PROMPT_REDRAW.
++ * Initialize with GHOSTTY_INIT_SIZED(GhosttyTerminalPromptRedraw).
 + *
 + * @ingroup terminal
 + */
 +typedef struct {
++  size_t size;
++
 +  /** What the terminal is waiting for. */
 +  GhosttyTerminalPromptRedrawState state;
 +
@@ -95,7 +82,7 @@ index fd7ace0b9..9b488b1b6 100644
  /**
   * Memory held by a terminal.
   *
-@@ -3125,6 +3211,13 @@ typedef enum GHOSTTY_ENUM_TYPED {
+@@ -3125,6 +3198,13 @@ typedef enum GHOSTTY_ENUM_TYPED {
     * Output type: bool *
     */
    GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2 = 44,
@@ -109,22 +96,12 @@ index fd7ace0b9..9b488b1b6 100644
    GHOSTTY_TERMINAL_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
  } GhosttyTerminalData;
  
-@@ -3181,6 +3274,25 @@ GHOSTTY_API void ghostty_terminal_free(GhosttyTerminal terminal);
+@@ -3181,6 +3261,15 @@ GHOSTTY_API void ghostty_terminal_free(GhosttyTerminal terminal);
   */
  GHOSTTY_API void ghostty_terminal_reset(GhosttyTerminal terminal);
  
 +/**
-+ * Stop waiting for a prompt redraw.
-+ *
-+ * Clears the prompt redraw state of every screen, so
-+ * GHOSTTY_TERMINAL_DATA_PROMPT_REDRAW reports
-+ * GHOSTTY_TERMINAL_PROMPT_REDRAW_STATE_NONE until the next resize erases a
-+ * prompt. The generation is kept. Call this when the renderer stops
-+ * waiting, whether it gave up or saw the redraw complete. Otherwise the
-+ * wait stays on, and the expected input of the next one is compared
-+ * against the most input any earlier erase saw.
-+ *
-+ * See GhosttyTerminalPromptRedraw.
++ * Cancel the active screen's prompt redraw wait, preserving its generation.
 + *
 + * @param terminal The terminal handle (may be NULL, in which case this is a no-op)
 + *
@@ -136,7 +113,7 @@ index fd7ace0b9..9b488b1b6 100644
   * Resize the terminal to the given dimensions.
   *
 diff --git a/src/lib_vt.zig b/src/lib_vt.zig
-index 2e60d5143..f6a7e4357 100644
+index 2e60d51..f6a7e43 100644
 --- a/src/lib_vt.zig
 +++ b/src/lib_vt.zig
 @@ -314,6 +314,7 @@ comptime {
@@ -148,7 +125,7 @@ index 2e60d5143..f6a7e4357 100644
          @export(&c.terminal_set, .{ .name = "ghostty_terminal_set" });
          @export(&c.terminal_vt_write, .{ .name = "ghostty_terminal_vt_write" });
 diff --git a/src/terminal/Screen.zig b/src/terminal/Screen.zig
-index acf927337..0f0c660e7 100644
+index acf9273..247f993 100644
 --- a/src/terminal/Screen.zig
 +++ b/src/terminal/Screen.zig
 @@ -83,6 +83,19 @@ else
@@ -211,7 +188,7 @@ index acf927337..0f0c660e7 100644
  
      // Restore the cursor style.
      self.cursor.style = cursor_style;
-@@ -2456,6 +2475,120 @@ fn clearPromptForRedraw(
+@@ -2456,6 +2475,129 @@ fn clearPromptForRedraw(
      }
  }
  
@@ -310,6 +287,15 @@ index acf927337..0f0c660e7 100644
 +        .input;
 +}
 +
++pub fn finishPromptRedraw(self: *Screen) void {
++    switch (self.prompt_redraw.state) {
++        .input, .input_only => if (self.promptInputCells() >= self.prompt_redraw.input_cells) {
++            self.prompt_redraw = .{};
++        },
++        .none, .prompt => {},
++    }
++}
++
 +/// Non-empty input cells on the prompt the cursor is on, from its first row
 +/// down: what a shell redraw after clearPromptForRedraw has put back so far.
 +pub fn promptInputCells(self: *const Screen) usize {
@@ -333,7 +319,7 @@ index acf927337..0f0c660e7 100644
  ///
  /// If the style can't be set due to any internal errors (memory-related),
 diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
-index 26749920f..e2d6a0037 100644
+index 2674992..93c875b 100644
 --- a/src/terminal/Terminal.zig
 +++ b/src/terminal/Terminal.zig
 @@ -2874,6 +2874,9 @@ pub fn semanticPrompt(
@@ -363,25 +349,48 @@ index 26749920f..e2d6a0037 100644
              // If our current row is marked as a prompt and we're
              // at column zero then we assume we're un-prompting. This
              // is a heuristic to deal with fish, mostly. The issue that
-@@ -2913,6 +2920,16 @@ pub fn semanticPrompt(
+@@ -2913,6 +2920,10 @@ pub fn semanticPrompt(
      }
  }
  
-+/// Stop waiting for the prompt redraw a resize started (see
-+/// Screen.prompt_redraw), whether or not the shell finished it. Whoever
-+/// presents the screen calls this when it gives up waiting or has seen
-+/// the redraw complete. Every screen is cleared so a screen switch cannot
-+/// bring a stale wait back. The generations are kept.
 +pub fn promptRedrawEnd(self: *Terminal) void {
-+    var it = self.screens.all.iterator();
-+    while (it.next()) |entry| entry.value.*.prompt_redraw = .{};
++    self.screens.active.prompt_redraw = .{};
 +}
 +
  // OSC 133;L
  fn semanticPromptFreshLine(self: *Terminal) !void {
      const left_margin = if (self.screens.active.cursor.x < self.scrolling_region.left)
+@@ -5068,6 +5079,7 @@ pub fn resize(
+         .prompt_redraw = self.flags.shell_redraws_prompt,
+         .pull_scrollback = self.flags.resize_pull_scrollback,
+     });
++    if (primary != self.screens.active) primary.prompt_redraw = .{};
+
+     // Alternate screen, if it exists, doesn't reflow. The primary resize
+     // above can't be losslessly undone, so if the alternate resize fails we
+@@ -5831,7 +5843,7 @@ pub fn switchScreen(self: *Terminal, key: ScreenSet.Key) !?*Screen {
+     // Mark our terminal as dirty to redraw the grid.
+     self.flags.dirty.clear = true;
+
+-    // Finalize the switch
++    old.prompt_redraw = .{};
+     self.screens.switchTo(key);
+
+     return old;
+diff --git a/src/terminal/c/abi/symbols.txt b/src/terminal/c/abi/symbols.txt
+index ba07c2b..b809aa3 100644
+--- a/src/terminal/c/abi/symbols.txt
++++ b/src/terminal/c/abi/symbols.txt
+@@ -184,6 +184,7 @@ ghostty_terminal_grid_ref_track
+ ghostty_terminal_new
+ ghostty_terminal_paste
+ ghostty_terminal_point_from_grid_ref
++ghostty_terminal_prompt_redraw_end
+ ghostty_terminal_reset
+ ghostty_terminal_resize
+ ghostty_terminal_scroll_viewport
 diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
-index 151439de9..9ae1f10eb 100644
+index 151439d..9ae1f10 100644
 --- a/src/terminal/c/main.zig
 +++ b/src/terminal/c/main.zig
 @@ -197,6 +197,7 @@ pub const sys_set = sys.set;
@@ -393,10 +402,26 @@ index 151439de9..9ae1f10eb 100644
  pub const terminal_set = terminal.set;
  pub const terminal_vt_write = terminal.vt_write;
 diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
-index abb7f44a5..bcc190b59 100644
+index abb7f44..389fa88 100644
 --- a/src/terminal/c/terminal.zig
 +++ b/src/terminal/c/terminal.zig
-@@ -1872,6 +1872,11 @@ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
+@@ -1072,6 +1072,7 @@ pub fn vt_write(
+     const wrapper = terminal_ orelse return;
+     const ptr = ptr_ orelse return;
+     wrapper.stream.nextSlice(ptr[0..len]);
++    wrapper.terminal.screens.active.finishPromptRedraw();
+ }
+
+ /// A boundary as a C bit flag. The C API takes and reports boundaries as a
+@@ -1179,6 +1180,7 @@ pub fn vt_write_until(
+     const requested = Boundary.setFromBits(boundaries) orelse
+         return .invalid_value;
+
++    defer wrapper.terminal.screens.active.finishPromptRedraw();
+     const stop = wrapper.stream.nextSliceUntil(input, requested) orelse {
+         lib.sizedSet(out, "consumed", len);
+         return .no_value;
+@@ -1872,6 +1874,11 @@ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
      if (sync) Effects.renderHoldTrampoline(&wrapper.stream.handler, false);
  }
  
@@ -408,7 +433,7 @@ index abb7f44a5..bcc190b59 100644
  /// C: GhosttyKittyGraphics
  pub const KittyGraphics = kitty_gfx_c.KittyGraphics;
  
-@@ -1881,6 +1886,32 @@ pub const TerminalScreen = ScreenSet.Key;
+@@ -1881,6 +1888,35 @@ pub const TerminalScreen = ScreenSet.Key;
  /// C: GhosttyTerminalScrollbar
  pub const TerminalScrollbar = PageList.Scrollbar.C;
  
@@ -417,10 +442,13 @@ index abb7f44a5..bcc190b59 100644
 +
 +/// C: GhosttyTerminalPromptRedraw
 +pub const PromptRedraw = extern struct {
++    size: usize = @sizeOf(PromptRedraw),
 +    state: PromptRedrawState,
 +    generation: u64,
 +    expected_input_cells: u64,
 +    current_input_cells: u64,
++
++    pub const sized_base = "current_input_cells";
 +
 +    fn init(screen: *const Screen) PromptRedraw {
 +        const redraw = screen.prompt_redraw;
@@ -441,7 +469,7 @@ index abb7f44a5..bcc190b59 100644
  /// C: GhosttyTerminalMemoryUsage
  ///
  /// This is a sized struct, so new fields may only be added to the end.
-@@ -1982,6 +2013,7 @@ pub const TerminalData = enum(c_int) {
+@@ -1982,6 +2018,7 @@ pub const TerminalData = enum(c_int) {
      memory_usage = 42,
      mouse_shift_capture = 43,
      modify_other_keys_state_2 = 44,
@@ -449,7 +477,7 @@ index abb7f44a5..bcc190b59 100644
  
      _,
  
-@@ -2031,6 +2063,7 @@ pub const TerminalData = enum(c_int) {
+@@ -2031,6 +2068,7 @@ pub const TerminalData = enum(c_int) {
              .selection => selection_c.CSelection,
              .mode => ModeConfig,
              .memory_usage => TerminalMemoryUsage,
@@ -457,16 +485,19 @@ index abb7f44a5..bcc190b59 100644
              _ => void,
          };
      }
-@@ -2172,6 +2205,7 @@ fn getTyped(
+@@ -2172,6 +2210,10 @@ fn getTyped(
          },
          .cursor_at_prompt => out.* = t.cursorIsAtPrompt(),
          .modify_other_keys_state_2 => out.* = t.flags.modify_other_keys_2,
-+        .prompt_redraw => out.* = .init(t.screens.active),
++        .prompt_redraw => {
++            if (!lib.sizedCheck(.output, out)) return .invalid_value;
++            lib.sizedWrite(out, .init(t.screens.active));
++        },
          .memory_usage => {
              if (!lib.sizedCheck(.output, out)) return .invalid_value;
              lib.sizedWrite(out, .init(t));
 diff --git a/src/terminal/c/types.zig b/src/terminal/c/types.zig
-index 17970a17a..1567fe96a 100644
+index 17970a1..1567fe9 100644
 --- a/src/terminal/c/types.zig
 +++ b/src/terminal/c/types.zig
 @@ -434,6 +434,7 @@ pub const type_decls = [_]TypeDecl{

@@ -59,7 +59,8 @@ internal class ImeHostView(
     private var restartAfterBatch = false
 
     private var extractedTextToken = -1
-    private var cursorUpdatesMonitor = false
+    var cursorUpdatesMonitor = false
+        private set
 
     private var deadChar = 0
     private val consumedShortcutKeys = HashSet<Int>()
@@ -192,17 +193,17 @@ internal class ImeHostView(
             return true
         }
         val action = when (event.action) {
-            KeyEvent.ACTION_DOWN -> if (event.repeatCount > 0) SessionNative.KEY_ACTION_REPEAT else SessionNative.KEY_ACTION_PRESS
-            KeyEvent.ACTION_UP -> SessionNative.KEY_ACTION_RELEASE
+            KeyEvent.ACTION_DOWN -> if (event.repeatCount > 0) SessionAbi.KEY_ACTION_REPEAT else SessionAbi.KEY_ACTION_PRESS
+            KeyEvent.ACTION_UP -> SessionAbi.KEY_ACTION_RELEASE
             else -> return false
         }
-        if (action != SessionNative.KEY_ACTION_RELEASE && terminalView.handleLocalShortcut(event)) {
+        if (action != SessionAbi.KEY_ACTION_RELEASE && terminalView.handleLocalShortcut(event)) {
             consumedShortcutKeys.add(event.keyCode)
             return true
         }
         if (terminalView.readOnly) return false
         val modifierKey = isModifierKey(event.keyCode)
-        val stickyMeta = if (action == SessionNative.KEY_ACTION_PRESS && !modifierKey) {
+        val stickyMeta = if (action == SessionAbi.KEY_ACTION_PRESS && !modifierKey) {
             terminalView.extraKeysState?.currentMetaState() ?: 0
         } else {
             0
@@ -217,22 +218,22 @@ internal class ImeHostView(
         var unicode = event.getUnicodeChar(metaState and unicodeMask.inv())
         var deadKey = false
         if (unicode and KeyCharacterMap.COMBINING_ACCENT != 0) {
-            if (action == SessionNative.KEY_ACTION_PRESS) deadChar = unicode and KeyCharacterMap.COMBINING_ACCENT_MASK
+            if (action == SessionAbi.KEY_ACTION_PRESS) deadChar = unicode and KeyCharacterMap.COMBINING_ACCENT_MASK
             deadKey = true
             unicode = 0
-        } else if (deadChar != 0 && action == SessionNative.KEY_ACTION_PRESS && unicode != 0) {
+        } else if (deadChar != 0 && action == SessionAbi.KEY_ACTION_PRESS && unicode != 0) {
             val combined = KeyCharacterMap.getDeadChar(deadChar, unicode)
             if (combined > 0) unicode = combined
             deadChar = 0
         }
         val hardware = !fromIme && isHardwareEvent(event)
-        if (hardware && action == SessionNative.KEY_ACTION_PRESS && unicode != 0 && stickyMeta == 0 &&
+        if (hardware && action == SessionAbi.KEY_ACTION_PRESS && unicode != 0 && stickyMeta == 0 &&
             metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_META_MASK) == 0
         ) {
             if (takeRecent(recentCommitChars, unicode)) return true
             remember(recentKeyChars, unicode)
         }
-        if (action == SessionNative.KEY_ACTION_PRESS && !modifierKey && !deadKey) endLine()
+        if (action == SessionAbi.KEY_ACTION_PRESS && !modifierKey && !deadKey) endLine()
         val bytes = SessionNative.encodeKey(
             handle,
             event.keyCode,
@@ -276,7 +277,7 @@ internal class ImeHostView(
             }
             text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0 -> {
                 flushOutput()
-                terminalView.pasteText(text, fromClipboard = false)
+                terminalView.paste(text)
                 resetAfterBatch = true
             }
             else -> {
@@ -333,9 +334,9 @@ internal class ImeHostView(
     }
 
     private fun sendKeyPress(handle: Long, keyCode: Int, metaState: Int, unshifted: Int, text: String?) {
-        SessionNative.encodeKey(handle, keyCode, SessionNative.KEY_ACTION_PRESS, metaState, unshifted, text, false)
+        SessionNative.encodeKey(handle, keyCode, SessionAbi.KEY_ACTION_PRESS, metaState, unshifted, text, false)
             ?.let(::queueOutput)
-        SessionNative.encodeKey(handle, keyCode, SessionNative.KEY_ACTION_RELEASE, metaState, unshifted, text, false)
+        SessionNative.encodeKey(handle, keyCode, SessionAbi.KEY_ACTION_RELEASE, metaState, unshifted, text, false)
             ?.let(::queueOutput)
     }
 

@@ -5,10 +5,6 @@
 
 namespace ghostty_android {
 
-// Pixel metrics of one cell of a GlyphRasterizer, measured from the cell's top.
-// Ghostty derives overlinePosition = 0, overlineThickness = boxThickness =
-// underlineThickness, cursorThickness = 1 and cursorHeight = cellHeight unless
-// adjusted by configuration.
 struct CellMetrics {
   int32_t cellWidth;
   int32_t cellHeight;
@@ -17,14 +13,6 @@ struct CellMetrics {
   int32_t underlineThickness;
   int32_t strikethroughPosition;
   int32_t strikethroughThickness;
-  // Negative values are above the cell.
-  int32_t overlinePosition;
-  int32_t overlineThickness;
-  int32_t boxThickness;
-  int32_t cursorThickness;
-  int32_t cursorHeight;
-  // Cap height of the primary font; sizes the lock cursor as Ghostty sizes
-  // Nerd Font icons.
   float capHeight;
 };
 

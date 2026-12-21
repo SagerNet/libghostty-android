@@ -45,7 +45,7 @@ void appendUtf8(std::string& out, uint32_t cp) {
   }
 }
 
-}  // namespace
+}
 
 void setJavaVm(JavaVM* vm) { gVm = vm; }
 
@@ -153,4 +153,4 @@ bool clearException(JNIEnv* env, const char* where) {
   return true;
 }
 
-}  // namespace ghostty_android
+}

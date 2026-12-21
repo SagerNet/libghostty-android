@@ -1,7 +1,5 @@
 package io.github.sagernet.libghostty
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Rect
@@ -20,6 +18,7 @@ import android.view.PointerIcon
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
 import android.view.accessibility.AccessibilityManager
@@ -63,24 +62,14 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         set(value) {
             if (field == value) return
             field = value
-            if (value && imeHostView.isFocused) hideIme()
+            if (value) {
+                if (imeHostView.isFocused) hideIme() else cancelImeShow()
+            }
             imeHostView.onReadOnlyChanged()
         }
 
     /** Sees hardware key events before the terminal; returning true consumes the event. */
     public var onHardwareKeyShortcut: ((KeyEvent) -> Boolean)? = null
-
-    /** False while the host keeps the view attached but out of sight, such as an inactive tab. */
-    public var isTerminalVisible: Boolean = true
-        set(value) {
-            if (field == value) return
-            field = value
-            if (!value && imeHostView.isFocused) hideIme()
-            imeHostView.isFocusable = value
-            imeHostView.isFocusableInTouchMode = value
-            surfaceView.visibility = if (value) VISIBLE else INVISIBLE
-            updateEffectiveVisibility()
-        }
 
     public var session: GhosttyTerminalSession? = null
         set(value) {
@@ -133,16 +122,19 @@ public class GhosttyTerminalView @JvmOverloads constructor(
 
     /** Pastes [text] through the unsafe paste confirmation and the terminal's paste encoding. */
     public fun paste(text: CharSequence) {
-        pasteText(text, fromClipboard = true)
+        pasteText(text, SessionAbi.PASTE_SOURCE_TEXT)
     }
 
-    internal fun pasteText(text: CharSequence, fromClipboard: Boolean) {
+    private fun pasteText(text: CharSequence, source: Int) {
+        val target = session ?: return
         if (inputHandle() == null || text.isEmpty()) return
         imeHostView.breakComposition()
         val string = text.toString()
         val send = {
-            inputHandle()?.let { handle ->
-                SessionNative.encodePaste(handle, string, fromClipboard)?.let(::sendInputBytes)
+            if (session === target) {
+                inputHandle()?.let { handle ->
+                    SessionNative.encodePaste(handle, string, source)?.let(::sendInputBytes)
+                }
             }
             Unit
         }
@@ -154,7 +146,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         if (inputHandle() == null) return
         extraKeysState?.consumeModifiers()
         if (uiHandler.onPasteRequested(this)) return
-        session?.readClipboardText()?.takeIf { it.isNotEmpty() }?.let(::paste)
+        session?.readClipboardText()?.let { pasteText(it, SessionAbi.PASTE_SOURCE_CLIPBOARD) }
     }
 
     /** Focuses the terminal and shows the soft keyboard unless a hardware keyboard is connected or [readOnly] is set. */
@@ -163,10 +155,10 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     }
 
     private fun requestIme(tapped: Boolean) {
+        cancelImeShow()
+        pendingImeShow = !readOnly && (tapped || !hasHardwareKeyboard())
         imeHostView.requestFocus()
-        if (readOnly || (!tapped && hasHardwareKeyboard())) return
-        imeRequestedUntil = SystemClock.uptimeMillis() + IME_REQUEST_TIMEOUT_MS
-        applyImeRequest()
+        consumePendingImeShow()
     }
 
     internal val surfaceView: InternalSurfaceView = InternalSurfaceView(context, this)
@@ -204,14 +196,39 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     private var imeOverlapPx = 0
     private var imeAnimating = false
     private var viewportShiftPx = 0
-    private val relayoutRunnable = Runnable { applyGridLayout() }
-    private var relayoutPending = false
+    private var awaitingImeLayout = false
+    private val imeLayoutListener = object : ViewTreeObserver.OnPreDrawListener {
+        override fun onPreDraw(): Boolean {
+            viewTreeObserver.removeOnPreDrawListener(this)
+            awaitingImeLayout = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                rootWindowInsets?.let { imeOverlapPx = imeOverlap(it) }
+            }
+            applyGridLayout()
+            return true
+        }
+    }
+    private val scheduleImeLayout = Runnable {
+        viewTreeObserver.addOnPreDrawListener(imeLayoutListener)
+        invalidate()
+    }
 
     // Visibility and focus.
     private var attached = false
     private var effectivelyVisible = false
     private var terminalFocused = false
-    private var imeRequestedUntil = 0L
+    private var pendingImeShow = false
+    private val retryImeShow = Runnable {
+        if (canShowIme()) imm.showSoftInput(imeHostView, 0)
+    }
+    private val showImeRunnable = Runnable {
+        if (!canShowIme()) return@Runnable
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            imeHostView.windowInsetsController?.show(WindowInsets.Type.ime())
+        } else if (!imm.showSoftInput(imeHostView, 0)) {
+            postOnAnimation(retryImeShow)
+        }
+    }
 
     // Preedit forwarded to the renderer; kept for renderer recreation.
     private var preeditText: String? = null
@@ -221,7 +238,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
 
     // Selection.
     private var selectionActive = false
-    private var selectionRefreshUntil = 0L
+    private var lastSelectionScrollGeneration = 0
     private val selectionRefreshCallback = Runnable { refreshSelectionDuringScroll() }
     private var selectionRefreshScheduled = false
 
@@ -239,8 +256,6 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     private var lastY = 0f
     private var scrollRemainderPx = 0f
     private var menuWasShown = false
-    private var flingEndTime = 0L
-    private var flingTowardsBottom = false
     private val longPressRunnable = Runnable { onLongPress() }
 
     // Tap counting.
@@ -250,15 +265,6 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     private var lastTapY = 0f
     private val tapRunnable = Runnable { dispatchTaps() }
 
-    // Selection dragging: the fixed endpoint in viewport cells, adjusted when
-    // the view scrolls under the drag.
-    private var fixedColumn = 0
-    private var fixedRow = 0
-    private var wordStartColumn = 0
-    private var wordStartRow = 0
-    private var wordEndColumn = 0
-    private var wordEndRow = 0
-    private var dragFromWord = false
     private var dragOffsetY = 0f
     private var edgeScrollDirection = 0
     private val edgeScrollRunnable = Runnable { edgeScroll() }
@@ -276,14 +282,12 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     private val keyFlingCallback = Runnable { stepKeyFling() }
 
     // Mouse.
-    private var mouseButton = SessionNative.MOUSE_BUTTON_NONE
+    private var mouseButton = SessionAbi.MOUSE_BUTTON_NONE
     private var mouseClickCount = 0
     private var lastMouseDownTime = 0L
     private var mouseSelecting = false
-    private var mouseAnchorColumn = 0
-    private var mouseAnchorRow = 0
     private var wheelRemainder = 0f
-    private val wheelSettleRunnable = Runnable { withRenderer(RendererNative::releaseScroll) }
+    private val wheelSettleRunnable = Runnable { releaseScroll() }
 
     init {
         descendantFocusability = FOCUS_AFTER_DESCENDANTS
@@ -304,28 +308,32 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         accessibilityManager.addTouchExplorationStateChangeListener(touchExplorationListener)
         updateAccessibilityProvider()
         updateEffectiveVisibility()
+        if (pendingImeShow) imeHostView.requestFocus()
+        consumePendingImeShow()
+        applyGridLayout()
         requestApplyInsets()
     }
 
     override fun onDetachedFromWindow() {
-        if (relayoutPending) applyGridLayout()
         attached = false
-        dismissInteraction()
+        imeAnimating = false
+        cancelImeLayout()
+        cancelImeShow()
+        updateEffectiveVisibility()
         accessibilityManager.removeTouchExplorationStateChangeListener(touchExplorationListener)
         updateAccessibilityProvider()
         removeCallbacks(tapRunnable)
         removeCallbacks(wheelSettleRunnable)
-        imeRequestedUntil = 0L
         super.onDetachedFromWindow()
-        updateEffectiveVisibility()
     }
 
     // InternalSurfaceView created a NativeRenderer for this view.
     internal fun onRendererCreated() {
         val renderer = surfaceView.renderer.takeIf { it != 0L } ?: return
         RendererNative.setSession(renderer, session?.nativeHandle ?: 0L)
-        rasterizer?.let { RendererNative.setFont(renderer, it) }
-        gridLayout?.let { RendererNative.setPadding(renderer, it.originX, it.originY) }
+        rasterizer?.let {
+            RendererNative.setFont(renderer, it, gridLayout?.originX ?: 0, gridLayout?.originY ?: 0, pinchScale)
+        }
         RendererNative.setVisible(renderer, effectivelyVisible)
         RendererNative.setFocused(renderer, terminalFocused)
         RendererNative.setPreedit(renderer, preeditText, preeditCursor)
@@ -335,7 +343,9 @@ public class GhosttyTerminalView @JvmOverloads constructor(
 
     // InternalSurfaceView is about to destroy the renderer.
     internal fun onRendererDestroying() {
-        flingEndTime = 0L
+        removeCallbacks(selectionRefreshCallback)
+        selectionRefreshScheduled = false
+        lastSelectionScrollGeneration = 0
     }
 
     private inline fun withRenderer(block: (Long) -> Unit) {
@@ -354,16 +364,17 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     }
 
     private fun updateEffectiveVisibility() {
-        val visible = attached && windowVisibility == VISIBLE && isShown && isTerminalVisible
+        val visible = attached && windowVisibility == VISIBLE && isShown
         if (visible == effectivelyVisible) return
         effectivelyVisible = visible
-        if (!visible) dismissInteraction()
-        withRenderer { RendererNative.setVisible(it, visible) }
-        importantForAccessibility = if (isTerminalVisible) {
-            IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        if (!visible) {
+            if (imeHostView.isFocused) hideIme() else cancelImeShow()
+            session?.cancelClipboardPrompt()
+            dismissInteraction()
         } else {
-            IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            consumePendingImeShow()
         }
+        withRenderer { RendererNative.setVisible(it, visible) }
     }
 
     // Ends every transient interaction: selection, menu, magnifier, scrolling.
@@ -378,12 +389,12 @@ public class GhosttyTerminalView @JvmOverloads constructor(
 
     internal fun onImeHostFocusChanged(focused: Boolean) {
         updateTerminalFocus()
-        if (focused) applyImeRequest()
+        if (focused) consumePendingImeShow() else cancelImeShow()
     }
 
     internal fun onImeHostWindowFocusChanged(hasWindowFocus: Boolean) {
         updateTerminalFocus()
-        if (hasWindowFocus) applyImeRequest()
+        if (hasWindowFocus) consumePendingImeShow()
     }
 
     private fun updateTerminalFocus() {
@@ -395,20 +406,23 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         SessionNative.encodeFocus(handle, focused)?.takeIf { it.isNotEmpty() }?.let { session?.sendInput(it) }
     }
 
-    // A show request survives a hide issued in the same frame by the previous
-    // focus owner, such as a screen being popped.
-    private fun applyImeRequest() {
-        if (SystemClock.uptimeMillis() > imeRequestedUntil) return
-        if (!isAttachedToWindow || !imeHostView.isFocused || !imeHostView.hasWindowFocus()) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            imeHostView.windowInsetsController?.show(WindowInsets.Type.ime())
-        } else {
-            imm.showSoftInput(imeHostView, 0)
-        }
+    private fun canShowIme(): Boolean = effectivelyVisible && !readOnly && isAttachedToWindow &&
+        imeHostView.isFocused && imeHostView.hasWindowFocus()
+
+    private fun consumePendingImeShow() {
+        if (!pendingImeShow || !canShowIme()) return
+        pendingImeShow = false
+        postOnAnimation(showImeRunnable)
+    }
+
+    private fun cancelImeShow() {
+        pendingImeShow = false
+        removeCallbacks(showImeRunnable)
+        removeCallbacks(retryImeShow)
     }
 
     private fun hideIme() {
-        imeRequestedUntil = 0L
+        cancelImeShow()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             imeHostView.windowInsetsController?.hide(WindowInsets.Type.ime())
         } else {
@@ -447,11 +461,6 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     }
 
     override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && insets.isVisible(WindowInsets.Type.ime())) {
-            imeRequestedUntil = 0L
-        } else {
-            applyImeRequest()
-        }
         val overlap = imeOverlap(insets)
         if (overlap != imeOverlapPx) {
             imeOverlapPx = overlap
@@ -464,8 +473,13 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     private fun installImeAnimationCallback() {
         setWindowInsetsAnimationCallback(
             object : WindowInsetsAnimation.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                private var currentImeAnimation: WindowInsetsAnimation? = null
+
                 override fun onPrepare(animation: WindowInsetsAnimation) {
-                    if (animation.typeMask and WindowInsets.Type.ime() != 0) imeAnimating = true
+                    if (animation.typeMask and WindowInsets.Type.ime() == 0) return
+                    cancelImeLayout()
+                    currentImeAnimation = animation
+                    imeAnimating = true
                 }
 
                 override fun onProgress(
@@ -480,12 +494,11 @@ public class GhosttyTerminalView @JvmOverloads constructor(
                 }
 
                 override fun onEnd(animation: WindowInsetsAnimation) {
-                    if (animation.typeMask and WindowInsets.Type.ime() == 0 || !imeAnimating) return
+                    if (animation !== currentImeAnimation || !imeAnimating) return
+                    currentImeAnimation = null
                     imeAnimating = false
-                    rootWindowInsets?.let { imeOverlapPx = imeOverlap(it) }
-                    // A host padding for the keyboard lays out its final size
-                    // after this callback.
-                    scheduleGridLayout()
+                    awaitingImeLayout = true
+                    postOnAnimation(scheduleImeLayout)
                 }
             },
         )
@@ -506,43 +519,49 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         return (bottom - belowView).coerceIn(0, height)
     }
 
-    // The first layout applies at once; later geometry changes wait for the
-    // keyboard animation to end, or for the size to settle, so a moving
-    // keyboard resizes the terminal once.
+    private fun cancelImeLayout() {
+        if (!awaitingImeLayout) return
+        awaitingImeLayout = false
+        removeCallbacks(scheduleImeLayout)
+        viewTreeObserver.removeOnPreDrawListener(imeLayoutListener)
+    }
+
     private fun scheduleGridLayout() {
-        if (gridLayout == null) {
+        if (gridLayout != null && (imeAnimating || awaitingImeLayout)) {
+            updateViewportShift()
+        } else {
             applyGridLayout()
-            return
         }
-        relayoutPending = true
-        removeCallbacks(relayoutRunnable)
-        if (!imeAnimating) postDelayed(relayoutRunnable, RELAYOUT_SETTLE_MS)
-        updateViewportShift()
     }
 
     private fun onFontChanged() {
+        if (gesture == Gesture.PINCH) {
+            pinchScale = 1f
+            resetGestureState()
+        }
         rasterizer = null
         clearSelection()
-        applyGridLayout()
+        scheduleGridLayout()
     }
 
     private fun applyGridLayout() {
-        relayoutPending = false
-        removeCallbacks(relayoutRunnable)
         if (width == 0 || height == 0) return
+        val fontChanged = rasterizer == null
         val rasterizer = rasterizer ?: GlyphRasterizer.obtain(
             typeface,
             TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSizeSp, resources.displayMetrics),
-        ).also {
-            rasterizer = it
-            withRenderer { renderer -> RendererNative.setFont(renderer, it) }
-        }
+        ).also { this.rasterizer = it }
         val cellWidth = rasterizer.cellWidthPx.coerceAtLeast(1)
         val cellHeight = rasterizer.cellHeightPx.coerceAtLeast(1)
         val columns = (width / cellWidth).coerceAtLeast(1)
         val rows = ((height - imeOverlapPx) / cellHeight).coerceAtLeast(1)
         val layout = TerminalGridLayout(columns, rows, cellWidth, cellHeight, (width - columns * cellWidth) / 2, 0)
         val previous = gridLayout
+        if (fontChanged) {
+            withRenderer { RendererNative.setFont(it, rasterizer, layout.originX, layout.originY, pinchScale) }
+        } else if (layout != previous) {
+            withRenderer { RendererNative.setPadding(it, layout.originX, layout.originY) }
+        }
         if (previous == null || layout != previous) {
             if (previous != null &&
                 (previous.columns != columns || previous.cellWidthPx != cellWidth || previous.cellHeightPx != cellHeight)
@@ -550,7 +569,6 @@ public class GhosttyTerminalView @JvmOverloads constructor(
                 clearSelection()
             }
             gridLayout = layout
-            withRenderer { RendererNative.setPadding(it, layout.originX, layout.originY) }
             session?.resize(columns, rows, cellWidth, cellHeight)
             onGridLayoutChanged(layout)
         }
@@ -563,8 +581,8 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         val layout = gridLayout
         val handle = session?.nativeHandle?.takeIf { it != 0L }
         var shift = 0
-        if (relayoutPending && layout != null && handle != null &&
-            SessionNative.modeFlags(handle) and SessionNative.MODE_ALTERNATE_SCREEN == 0
+        if ((imeAnimating || awaitingImeLayout) && layout != null && handle != null &&
+            !SessionNative.modes(handle).isAlternateScreen
         ) {
             val cursor = SessionNative.cursorViewport(handle)
             val cursorBottom = layout.originY + (SessionNative.cursorRow(cursor) + 1) * layout.cellHeightPx
@@ -586,15 +604,15 @@ public class GhosttyTerminalView @JvmOverloads constructor(
 
     // Grid coordinates.
 
-    private fun scrollOffsetPx(): Float {
+    private fun scrollState(): RendererScrollState {
         val renderer = surfaceView.renderer
-        return if (renderer != 0L) RendererNative.scrollOffset(renderer) else 0f
+        return RendererScrollState(if (renderer != 0L) RendererNative.scrollState(renderer) else 0L)
     }
 
     // Top of a viewport row in view pixels as currently drawn.
     internal fun rowTopPx(row: Int): Float {
         val layout = gridLayout ?: return 0f
-        return layout.originY + row * layout.cellHeightPx - viewportShiftPx - scrollOffsetPx()
+        return layout.originY + row * layout.cellHeightPx - viewportShiftPx - scrollState().offsetPx
     }
 
     internal fun cellRect(column: Int, row: Int): RectF {
@@ -612,7 +630,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     // Unclamped, so drags past the edges can be detected.
     private fun rawRowAt(y: Float): Int {
         val layout = gridLayout ?: return 0
-        return floor((y - layout.originY + viewportShiftPx + scrollOffsetPx()) / layout.cellHeightPx).toInt()
+        return floor((y - layout.originY + viewportShiftPx + scrollState().offsetPx) / layout.cellHeightPx).toInt()
     }
 
     private fun rowAt(y: Float): Int = rawRowAt(y).coerceIn(0, (gridLayout?.rows ?: 1) - 1)
@@ -620,7 +638,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     // Pixels relative to the grid origin, for mouse reports.
     private fun gridX(x: Float): Float = x - (gridLayout?.originX ?: 0)
 
-    private fun gridY(y: Float): Float = y - (gridLayout?.originY ?: 0) + viewportShiftPx + scrollOffsetPx()
+    private fun gridY(y: Float): Float = y - (gridLayout?.originY ?: 0) + viewportShiftPx + scrollState().offsetPx
 
     internal fun cursorViewportRow(): Int? {
         val handle = session?.nativeHandle?.takeIf { it != 0L } ?: return null
@@ -643,7 +661,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         }
         clearSelection()
         val handle = session.nativeHandle
-        if (handle != 0L && SessionNative.modeFlags(handle) and SessionNative.MODE_VIEWPORT_AT_BOTTOM == 0) {
+        if (handle != 0L && !SessionNative.modes(handle).isViewportAtBottom) {
             withRenderer(RendererNative::stopScroll)
             stopKeyFling()
             SessionNative.scrollToBottom(handle)
@@ -691,7 +709,8 @@ public class GhosttyTerminalView @JvmOverloads constructor(
                 val rows = gridLayout?.rows ?: return false
                 withRenderer(RendererNative::stopScroll)
                 SessionNative.scrollViewport(handle, if (keyCode == KeyEvent.KEYCODE_PAGE_UP) -rows else rows)
-                onViewportScrolled()
+                imeHostView.onCursorGeometryChanged()
+                if (selectionActive) onSelectionChanged(selectionRangeOrNull())
                 return true
             }
         }
@@ -708,18 +727,20 @@ public class GhosttyTerminalView @JvmOverloads constructor(
 
     internal fun hasSelection(): Boolean = selectionActive || selectionOverlayView.isMenuShown
 
-    private fun selectionRangeOrNull(): IntArray? {
+    private fun selectionRangeOrNull(): SelectionRange? {
         if (!selectionActive) return null
         val handle = session?.nativeHandle?.takeIf { it != 0L } ?: return null
         return SessionNative.selectionRange(handle)
     }
 
-    private fun onSelectionChanged(selected: Boolean) {
+    private fun onSelectionChanged(range: SelectionRange?) {
+        val selected = range != null
         if (selectionActive != selected) {
             selectionActive = selected
+            if (selected) lastSelectionScrollGeneration = scrollState().generation
             updateContentEvents()
         }
-        selectionOverlayView.refresh(selectionRangeOrNull())
+        selectionOverlayView.refresh(range)
         if (!selected) selectionOverlayView.dismissMenu()
     }
 
@@ -728,7 +749,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         selectionOverlayView.dismissMagnifier()
         if (!selectionActive) return
         session?.nativeHandle?.takeIf { it != 0L }?.let(SessionNative::clearSelection)
-        onSelectionChanged(false)
+        onSelectionChanged(null)
     }
 
     internal fun selectAll() {
@@ -740,8 +761,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     internal fun copySelection() {
         val text = selectedText()
         if (!text.isNullOrEmpty()) {
-            (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                .setPrimaryClip(ClipData.newPlainText(null, text))
+            session?.writeClipboardText(text)
         }
         clearSelection()
     }
@@ -752,19 +772,10 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         val selected = if (line) {
             SessionNative.selectLine(handle, column, row)
         } else {
-            selectWordAt(handle, column, row) || SessionNative.selectLine(handle, column, row)
+            SessionNative.selectWord(handle, column, row, drag = false) ?: SessionNative.selectLine(handle, column, row)
         }
         onSelectionChanged(selected)
-        return selected
-    }
-
-    // Blanks around the cell are not a word.
-    private fun selectWordAt(handle: Long, column: Int, row: Int): Boolean {
-        if (SessionNative.selectWord(handle, column, row) && !SessionNative.selectionText(handle).isNullOrBlank()) {
-            return true
-        }
-        SessionNative.clearSelection(handle)
-        return false
+        return selected != null
     }
 
     private fun showSelectionMenu() {
@@ -772,8 +783,8 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         val range = selectionRangeOrNull() ?: return
         val handle = session?.nativeHandle?.takeIf { it != 0L } ?: return
         val items = ArrayList<SelectionOverlayView.MenuItemSpec>()
-        if (range[1] in 0 until layout.rows) {
-            linkAt(handle, range[0], range[1], httpOnly = false)?.let { url ->
+        if (range.startRow in 0 until layout.rows) {
+            linkAt(handle, range.startColumn, range.startRow, httpOnly = false)?.let { url ->
                 items += SelectionOverlayView.MenuItemSpec(context.getString(R.string.ghostty_open_link)) {
                     clearSelection()
                     uiHandler.openUrl(context, url)
@@ -791,7 +802,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         val column = columnAt(x)
         val row = rowAt(y)
         val items = ArrayList<SelectionOverlayView.MenuItemSpec>()
-        if (SessionNative.modeFlags(handle) and SessionNative.MODE_MOUSE_TRACKING == 0) {
+        if (!SessionNative.modes(handle).isMouseTracking) {
             linkAt(handle, column, row, httpOnly = false)?.let { url ->
                 items += SelectionOverlayView.MenuItemSpec(context.getString(R.string.ghostty_open_link)) {
                     uiHandler.openUrl(context, url)
@@ -808,9 +819,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     }
 
     private fun addPasteItem(items: MutableList<SelectionOverlayView.MenuItemSpec>) {
-        if (readOnly) return
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        if (!clipboard.hasPrimaryClip()) return
+        if (readOnly || session?.hasClipboardContent() != true) return
         items += SelectionOverlayView.MenuItemSpec(context.getString(android.R.string.paste)) {
             clearSelection()
             pasteFromClipboard()
@@ -843,26 +852,22 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         return null
     }
 
-    // Moves the handles and the menu along when the viewport scrolls while a
-    // selection exists; the renderer scrolls on its own thread.
     private fun onViewportScrolled() {
-        imeHostView.onCursorGeometryChanged()
-        if (!selectionActive) return
-        selectionRefreshUntil = SystemClock.uptimeMillis() + SELECTION_REFRESH_MS
-        if (!selectionRefreshScheduled) {
-            selectionRefreshScheduled = true
-            postOnAnimation(selectionRefreshCallback)
-        }
+        if (selectionRefreshScheduled || (!selectionActive && !imeHostView.cursorUpdatesMonitor)) return
+        selectionRefreshScheduled = true
+        postOnAnimation(selectionRefreshCallback)
     }
 
     private fun refreshSelectionDuringScroll() {
         selectionRefreshScheduled = false
-        if (!selectionActive) return
-        selectionOverlayView.refresh(selectionRangeOrNull())
-        if (SystemClock.uptimeMillis() < maxOf(selectionRefreshUntil, flingEndTime)) {
-            selectionRefreshScheduled = true
-            postOnAnimation(selectionRefreshCallback)
+        if (!effectivelyVisible) return
+        val state = scrollState()
+        if (state.generation != lastSelectionScrollGeneration) {
+            lastSelectionScrollGeneration = state.generation
+            imeHostView.onCursorGeometryChanged()
+            if (selectionActive) onSelectionChanged(selectionRangeOrNull())
         }
+        if (state.isAnimating) onViewportScrolled()
     }
 
     // Touch.
@@ -895,13 +900,9 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         lastY = event.y
         scrollRemainderPx = 0f
         menuWasShown = selectionOverlayView.isMenuShown
-        val flinging = keyFlingVelocity != 0f || (
-            SystemClock.uptimeMillis() < flingEndTime &&
-                !(flingTowardsBottom && session?.nativeHandle?.let(::viewportAtBottom) == true)
-            )
+        val flinging = keyFlingVelocity != 0f || scrollState().isFlinging
         withRenderer(RendererNative::stopScroll)
         stopKeyFling()
-        flingEndTime = 0L
         if (flinging) {
             gesture = Gesture.STOPPER
             return
@@ -909,8 +910,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         gesture = Gesture.PENDING
         if (selectionActive) {
             selectionOverlayView.handleAt(event.x, event.y)?.let { (handle, offset) ->
-                beginEndpointDrag(handle, offset)
-                return
+                if (beginEndpointDrag(handle == SelectionOverlayView.Handle.START, offset)) return
             }
         }
         postDelayed(longPressRunnable, ViewConfiguration.getLongPressTimeout().toLong())
@@ -920,7 +920,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         removeCallbacks(longPressRunnable)
         when (gesture) {
             Gesture.SELECTION_DRAG, Gesture.LONG_PRESS_PENDING -> finishSelectionDrag()
-            Gesture.LOCAL_SCROLL -> withRenderer(RendererNative::releaseScroll)
+            Gesture.LOCAL_SCROLL -> releaseScroll()
             Gesture.PINCH, Gesture.TWO_FINGER_SCROLL, Gesture.TWO_FINGER_PENDING -> return
             else -> Unit
         }
@@ -950,7 +950,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
             }
             Gesture.WHEEL_SCROLL, Gesture.KEY_SCROLL -> scrollByRows(lastY - y, wheel = gesture == Gesture.WHEEL_SCROLL, x)
             Gesture.LONG_PRESS_PENDING -> {
-                if (!dragFromWord || hypot(x - downX, y - downY) < touchSlop) return
+                if (hypot(x - downX, y - downY) < touchSlop) return
                 gesture = Gesture.SELECTION_DRAG
                 selectionOverlayView.dismissMenu()
                 updateSelectionDrag(x, y)
@@ -967,11 +967,11 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         gesture = Gesture.NONE
         val handle = session?.nativeHandle?.takeIf { it != 0L } ?: return
         if (selectionActive && beginSelectionDragFromTouch()) return
-        val flags = SessionNative.modeFlags(handle)
+        val modes = SessionNative.modes(handle)
         gesture = when {
-            flags and SessionNative.MODE_MOUSE_TRACKING != 0 -> Gesture.WHEEL_SCROLL
-            flags and SessionNative.MODE_ALTERNATE_SCREEN != 0 ->
-                if (flags and SessionNative.MODE_MOUSE_ALTERNATE_SCROLL != 0) Gesture.KEY_SCROLL else Gesture.NONE
+            modes.isMouseTracking -> Gesture.WHEEL_SCROLL
+            modes.isAlternateScreen ->
+                if (modes.isMouseAlternateScroll) Gesture.KEY_SCROLL else Gesture.NONE
             else -> Gesture.LOCAL_SCROLL
         }
         if (gesture == Gesture.LOCAL_SCROLL) setInteracting(true)
@@ -987,7 +987,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
                     tracker.computeCurrentVelocity(1000, maxFlingVelocity)
                     velocityY = (tracker.getYVelocity(event.getPointerId(0)) + tracker.getYVelocity(event.getPointerId(1))) / 2f
                 }
-                if (abs(velocityY) > minFlingVelocity) startFling(-velocityY) else withRenderer(RendererNative::releaseScroll)
+                if (abs(velocityY) > minFlingVelocity) startFling(-velocityY) else releaseScroll()
             }
             else -> Unit
         }
@@ -1006,17 +1006,13 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         tracker?.computeCurrentVelocity(1000, maxFlingVelocity)
         val velocityY = tracker?.yVelocity ?: 0f
         when (gesture) {
-            Gesture.STOPPER -> withRenderer(RendererNative::releaseScroll)
+            Gesture.STOPPER -> releaseScroll()
             Gesture.PENDING -> onTap(event.x, event.y)
             Gesture.LOCAL_SCROLL -> {
-                if (abs(velocityY) > minFlingVelocity) startFling(-velocityY) else withRenderer(RendererNative::releaseScroll)
+                if (abs(velocityY) > minFlingVelocity) startFling(-velocityY) else releaseScroll()
             }
             Gesture.KEY_SCROLL -> if (abs(velocityY) > minFlingVelocity) startKeyFling(-velocityY)
-            Gesture.LONG_PRESS_PENDING -> {
-                selectionOverlayView.dismissMagnifier()
-                if (selectionActive) showSelectionMenu()
-            }
-            Gesture.SELECTION_DRAG -> finishSelectionDrag()
+            Gesture.LONG_PRESS_PENDING, Gesture.SELECTION_DRAG -> finishSelectionDrag()
             else -> Unit
         }
         resetGestureState()
@@ -1025,17 +1021,18 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     private fun cancelGesture() {
         removeCallbacks(longPressRunnable)
         if (gesture == Gesture.SELECTION_DRAG || gesture == Gesture.LONG_PRESS_PENDING) {
-            stopEdgeScroll()
+            endSelectionDrag()
             selectionOverlayView.dismissMagnifier()
         }
         if (gesture == Gesture.PINCH) {
             pinchScale = 1f
             withRenderer { RendererNative.setPinchScale(it, 1f) }
         }
-        if (gesture == Gesture.LOCAL_SCROLL || gesture == Gesture.TWO_FINGER_SCROLL) withRenderer(RendererNative::releaseScroll)
-        if (gesture == Gesture.MOUSE && mouseButton != SessionNative.MOUSE_BUTTON_NONE) {
-            sendMouse(SessionNative.MOUSE_ACTION_RELEASE, mouseButton, lastX, lastY, 0)
-            mouseButton = SessionNative.MOUSE_BUTTON_NONE
+        if (gesture == Gesture.LOCAL_SCROLL || gesture == Gesture.TWO_FINGER_SCROLL) releaseScroll()
+        if (mouseSelecting) endSelectionDrag()
+        if (gesture == Gesture.MOUSE && mouseButton != SessionAbi.MOUSE_BUTTON_NONE) {
+            sendMouse(SessionAbi.MOUSE_ACTION_RELEASE, mouseButton, lastX, lastY, 0)
+            mouseButton = SessionAbi.MOUSE_BUTTON_NONE
         }
         resetGestureState()
     }
@@ -1065,17 +1062,13 @@ public class GhosttyTerminalView @JvmOverloads constructor(
 
     private fun startFling(velocityPxPerSecond: Float) {
         withRenderer { RendererNative.fling(it, velocityPxPerSecond) }
-        // Duration of the renderer's decay from this velocity to its stop threshold.
-        val speed = abs(velocityPxPerSecond)
-        val stop = RENDERER_FLING_STOP_ROWS_PER_SECOND * (gridLayout?.cellHeightPx ?: 0)
-        val seconds = if (speed > stop && stop > 0f) ln(speed / stop) / RENDERER_FLING_DECAY_PER_SECOND else 0f
-        flingEndTime = SystemClock.uptimeMillis() + (seconds * 1000).toLong() + RENDERER_SETTLE_MS
-        flingTowardsBottom = velocityPxPerSecond > 0f
         onViewportScrolled()
     }
 
-    private fun viewportAtBottom(handle: Long): Boolean =
-        handle != 0L && SessionNative.modeFlags(handle) and SessionNative.MODE_VIEWPORT_AT_BOTTOM != 0
+    private fun releaseScroll() {
+        withRenderer(RendererNative::releaseScroll)
+        onViewportScrolled()
+    }
 
     // Single finger drags with mouse tracking send wheel events; on the
     // alternate screen they send arrow keys through alternate scroll mode.
@@ -1090,8 +1083,8 @@ public class GhosttyTerminalView @JvmOverloads constructor(
 
     // Positive rows move towards newer output.
     private fun sendWheel(rows: Int, x: Float, y: Float) {
-        val button = if (rows > 0) SessionNative.MOUSE_BUTTON_WHEEL_DOWN else SessionNative.MOUSE_BUTTON_WHEEL_UP
-        repeat(abs(rows)) { sendMouse(SessionNative.MOUSE_ACTION_PRESS, button, x, y, 0) }
+        val button = if (rows > 0) SessionAbi.MOUSE_BUTTON_WHEEL_DOWN else SessionAbi.MOUSE_BUTTON_WHEEL_UP
+        repeat(abs(rows)) { sendMouse(SessionAbi.MOUSE_ACTION_PRESS, button, x, y, 0) }
     }
 
     private fun sendScrollKeys(rows: Int) {
@@ -1099,8 +1092,8 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         val keyCode = if (rows > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
         val output = ByteArrayOutputStream()
         repeat(abs(rows)) {
-            SessionNative.encodeKey(handle, keyCode, SessionNative.KEY_ACTION_PRESS, 0, 0, null, false)?.let { output.write(it) }
-            SessionNative.encodeKey(handle, keyCode, SessionNative.KEY_ACTION_RELEASE, 0, 0, null, false)?.let { output.write(it) }
+            SessionNative.encodeKey(handle, keyCode, SessionAbi.KEY_ACTION_PRESS, 0, 0, null, false)?.let { output.write(it) }
+            SessionNative.encodeKey(handle, keyCode, SessionAbi.KEY_ACTION_RELEASE, 0, 0, null, false)?.let { output.write(it) }
         }
         if (output.size() > 0) session?.sendInput(output.toByteArray())
     }
@@ -1177,9 +1170,11 @@ public class GhosttyTerminalView @JvmOverloads constructor(
 
     private fun finishPinch() {
         val size = (pinchStartFontSizeSp * pinchScale * 2f).roundToInt() / 2f
-        pinchScale = 1f
-        withRenderer { RendererNative.setPinchScale(it, 1f) }
         changeFontSizeByUser(size)
+        if (gesture == Gesture.PINCH) {
+            pinchScale = 1f
+            withRenderer { RendererNative.setPinchScale(it, 1f) }
+        }
     }
 
     private fun span(event: MotionEvent): Float =
@@ -1239,10 +1234,10 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         val stickyMeta = extraKeysState?.currentMetaState() ?: 0
         if (stickyMeta != 0) extraKeysState?.consumeModifiers()
         val superKey = stickyMeta and KeyEvent.META_META_ON != 0
-        val tracking = SessionNative.modeFlags(handle) and SessionNative.MODE_MOUSE_TRACKING != 0
+        val tracking = SessionNative.modes(handle).isMouseTracking
         if (tracking) {
-            sendMouse(SessionNative.MOUSE_ACTION_PRESS, SessionNative.MOUSE_BUTTON_LEFT, lastTapX, lastTapY, stickyMeta)
-            sendMouse(SessionNative.MOUSE_ACTION_RELEASE, SessionNative.MOUSE_BUTTON_LEFT, lastTapX, lastTapY, stickyMeta)
+            sendMouse(SessionAbi.MOUSE_ACTION_PRESS, SessionAbi.MOUSE_BUTTON_LEFT, lastTapX, lastTapY, stickyMeta)
+            sendMouse(SessionAbi.MOUSE_ACTION_RELEASE, SessionAbi.MOUSE_BUTTON_LEFT, lastTapX, lastTapY, stickyMeta)
             if (superKey) return
             if (row == cursorViewportRow()) {
                 if (!readOnly && !(isImeVisible() && imeHostView.isFocused)) requestIme(tapped = true)
@@ -1269,67 +1264,36 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         val row = rowAt(downY)
         withRenderer(RendererNative::stopScroll)
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-        if (selectWordAt(handle, column, row)) {
-            onSelectionChanged(true)
-            val range = selectionRangeOrNull()
-            if (range != null) {
-                wordStartColumn = range[0]
-                wordStartRow = range[1]
-                wordEndColumn = range[2]
-                wordEndRow = range[3]
-            }
-            dragFromWord = true
+        val range = SessionNative.selectWord(handle, column, row, drag = true)
+        onSelectionChanged(range)
+        if (range != null) {
             dragOffsetY = 0f
             gesture = Gesture.LONG_PRESS_PENDING
             selectionOverlayView.showMagnifier(downX, downY)
         } else {
             gesture = Gesture.NONE
-            onSelectionChanged(false)
             showPointMenu(downX, downY)
         }
     }
 
-    private fun beginEndpointDrag(handle: SelectionOverlayView.Handle, offsetY: Float) {
-        val range = selectionRangeOrNull() ?: return
-        if (handle == SelectionOverlayView.Handle.START) {
-            fixedColumn = range[2]
-            fixedRow = range[3]
-        } else {
-            fixedColumn = range[0]
-            fixedRow = range[1]
-        }
-        dragFromWord = false
+    private fun beginEndpointDrag(moveStart: Boolean, offsetY: Float): Boolean {
+        val handle = session?.nativeHandle?.takeIf { it != 0L } ?: return false
+        val range = SessionNative.beginSelectionDrag(handle, moveStart) ?: return false
+        onSelectionChanged(range)
         dragOffsetY = offsetY
         gesture = Gesture.SELECTION_DRAG
         selectionOverlayView.dismissMenu()
         setInteracting(true)
+        return true
     }
 
-    // A drag with a selection extends it: from the endpoint the drag starts
-    // near, otherwise from the selection start.
     private fun beginSelectionDragFromTouch(): Boolean {
-        val range = selectionRangeOrNull()
-        if (range == null) {
-            onSelectionChanged(false)
-            return false
-        }
+        val range = selectionOverlayView.range ?: return false
         val column = columnAt(downX)
-        val row = rawRowAt(downY)
-        val nearStart = abs(column - range[0]) <= 3 && abs(row - range[1]) <= 1
-        val nearEnd = abs(column - range[2]) <= 3 && abs(row - range[3]) <= 1
-        if (nearStart && !nearEnd) {
-            fixedColumn = range[2]
-            fixedRow = range[3]
-        } else {
-            fixedColumn = range[0]
-            fixedRow = range[1]
-        }
-        dragFromWord = false
-        dragOffsetY = 0f
-        gesture = Gesture.SELECTION_DRAG
-        selectionOverlayView.dismissMenu()
-        setInteracting(true)
-        return true
+        val row = rawRowAt(downY).toLong()
+        val nearStart = abs(column - range.startColumn) <= 3 && abs(row - range.startRow) <= 1
+        val nearEnd = abs(column - range.endColumn) <= 3 && abs(row - range.endRow) <= 1
+        return beginEndpointDrag(nearStart && !nearEnd, 0f)
     }
 
     private fun updateSelectionDrag(x: Float, y: Float) {
@@ -1350,46 +1314,27 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         selectionOverlayView.showMagnifier(x, cellRect(0, rawRow.coerceIn(0, layout.rows - 1)).centerY())
     }
 
-    private fun extendSelectionTo(column: Int, row: Int) {
+    private fun extendSelectionTo(column: Int, row: Int, scrollRows: Int = 0) {
         val handle = session?.nativeHandle?.takeIf { it != 0L } ?: return
-        val selected = if (dragFromWord) {
-            val beforeWord = row < wordStartRow || (row == wordStartRow && column < wordStartColumn)
-            if (beforeWord) {
-                SessionNative.setSelection(handle, wordEndColumn, wordEndRow, column, row)
-            } else {
-                SessionNative.setSelection(handle, wordStartColumn, wordStartRow, column, row)
-            }
-        } else {
-            SessionNative.setSelection(handle, fixedColumn, fixedRow, column, row)
-        }
-        onSelectionChanged(selected)
+        onSelectionChanged(SessionNative.extendSelectionDrag(handle, column, row, scrollRows))
     }
 
     private fun edgeScroll() {
         val direction = edgeScrollDirection
         if (direction == 0 || gesture != Gesture.SELECTION_DRAG) return
-        val handle = session?.nativeHandle?.takeIf { it != 0L } ?: return
         val layout = gridLayout ?: return
-        // Viewport rows of the fixed endpoints move with the content; at
-        // either end of the scrollback the viewport stays.
-        val before = SessionNative.selectionRange(handle)
-        SessionNative.scrollViewport(handle, direction)
-        val after = SessionNative.selectionRange(handle)
-        val moved = if (before != null && after != null) after[1] - before[1] else 0
-        fixedRow += moved
-        wordStartRow += moved
-        wordEndRow += moved
-        extendSelectionTo(columnAt(lastX), if (direction < 0) 0 else layout.rows - 1)
-        postDelayed(edgeScrollRunnable, EDGE_SCROLL_INTERVAL_MS)
+        extendSelectionTo(columnAt(lastX), if (direction < 0) 0 else layout.rows - 1, direction)
+        if (selectionActive) postDelayed(edgeScrollRunnable, EDGE_SCROLL_INTERVAL_MS)
     }
 
-    private fun stopEdgeScroll() {
+    private fun endSelectionDrag() {
         edgeScrollDirection = 0
         removeCallbacks(edgeScrollRunnable)
+        session?.nativeHandle?.takeIf { it != 0L }?.let(SessionNative::endSelectionDrag)
     }
 
     private fun finishSelectionDrag() {
-        stopEdgeScroll()
+        endSelectionDrag()
         selectionOverlayView.dismissMagnifier()
         if (selectionActive) showSelectionMenu()
     }
@@ -1398,7 +1343,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
 
     private fun onMouseTouchEvent(event: MotionEvent): Boolean {
         val handle = session?.nativeHandle?.takeIf { it != 0L } ?: return false
-        val tracking = SessionNative.modeFlags(handle) and SessionNative.MODE_MOUSE_TRACKING != 0
+        val tracking = SessionNative.modes(handle).isMouseTracking
         val x = event.x
         val y = event.y
         when (event.actionMasked) {
@@ -1413,14 +1358,14 @@ public class GhosttyTerminalView @JvmOverloads constructor(
                 if (tracking && !readOnly) {
                     clearSelection()
                     mouseButton = button
-                    sendMouse(SessionNative.MOUSE_ACTION_PRESS, button, x, y, event.metaState)
+                    sendMouse(SessionAbi.MOUSE_ACTION_PRESS, button, x, y, event.metaState)
                     return true
                 }
                 when (button) {
-                    SessionNative.MOUSE_BUTTON_RIGHT -> {
+                    SessionAbi.MOUSE_BUTTON_RIGHT -> {
                         if (selectionActive) showSelectionMenu() else showPointMenu(x, y)
                     }
-                    SessionNative.MOUSE_BUTTON_LEFT -> {
+                    SessionAbi.MOUSE_BUTTON_LEFT -> {
                         val now = SystemClock.uptimeMillis()
                         mouseClickCount = if (now - lastMouseDownTime <= ViewConfiguration.getDoubleTapTimeout()) {
                             mouseClickCount + 1
@@ -1433,9 +1378,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
                         when (mouseClickCount) {
                             1 -> {
                                 clearSelection()
-                                mouseAnchorColumn = column
-                                mouseAnchorRow = row
-                                mouseSelecting = true
+                                mouseSelecting = SessionNative.beginCellSelectionDrag(handle, column, row)
                                 if (event.metaState and (KeyEvent.META_META_ON or KeyEvent.META_CTRL_ON) != 0) {
                                     linkAt(handle, column, row, httpOnly = false)?.let { uiHandler.openUrl(context, it) }
                                 }
@@ -1449,21 +1392,20 @@ public class GhosttyTerminalView @JvmOverloads constructor(
             MotionEvent.ACTION_MOVE -> {
                 lastX = x
                 lastY = y
-                if (mouseButton != SessionNative.MOUSE_BUTTON_NONE) {
-                    sendMouse(SessionNative.MOUSE_ACTION_MOTION, mouseButton, x, y, event.metaState)
+                if (mouseButton != SessionAbi.MOUSE_BUTTON_NONE) {
+                    sendMouse(SessionAbi.MOUSE_ACTION_MOTION, mouseButton, x, y, event.metaState)
                 } else if (mouseSelecting) {
                     val column = columnAt(x)
                     val row = rowAt(y)
-                    if (selectionActive || column != mouseAnchorColumn || row != mouseAnchorRow) {
-                        onSelectionChanged(SessionNative.setSelection(handle, mouseAnchorColumn, mouseAnchorRow, column, row))
-                    }
+                    extendSelectionTo(column, row)
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (mouseButton != SessionNative.MOUSE_BUTTON_NONE) {
-                    sendMouse(SessionNative.MOUSE_ACTION_RELEASE, mouseButton, x, y, event.metaState)
-                    mouseButton = SessionNative.MOUSE_BUTTON_NONE
+                if (mouseButton != SessionAbi.MOUSE_BUTTON_NONE) {
+                    sendMouse(SessionAbi.MOUSE_ACTION_RELEASE, mouseButton, x, y, event.metaState)
+                    mouseButton = SessionAbi.MOUSE_BUTTON_NONE
                 }
+                if (mouseSelecting) endSelectionDrag()
                 mouseSelecting = false
                 gesture = Gesture.NONE
             }
@@ -1475,9 +1417,9 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         val buttons = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) event.actionButton else 0
         val state = if (buttons != 0) buttons else event.buttonState
         return when {
-            state and MotionEvent.BUTTON_SECONDARY != 0 -> SessionNative.MOUSE_BUTTON_RIGHT
-            state and MotionEvent.BUTTON_TERTIARY != 0 -> SessionNative.MOUSE_BUTTON_MIDDLE
-            else -> SessionNative.MOUSE_BUTTON_LEFT
+            state and MotionEvent.BUTTON_SECONDARY != 0 -> SessionAbi.MOUSE_BUTTON_RIGHT
+            state and MotionEvent.BUTTON_TERTIARY != 0 -> SessionAbi.MOUSE_BUTTON_MIDDLE
+            else -> SessionAbi.MOUSE_BUTTON_LEFT
         }
     }
 
@@ -1486,7 +1428,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         if (!event.isFromSource(InputDevice.SOURCE_CLASS_POINTER) || gridLayout == null) {
             return super.onGenericMotionEvent(event)
         }
-        val flags = SessionNative.modeFlags(handle)
+        val modes = SessionNative.modes(handle)
         when (event.actionMasked) {
             MotionEvent.ACTION_SCROLL -> {
                 val amount = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
@@ -1496,14 +1438,14 @@ public class GhosttyTerminalView @JvmOverloads constructor(
                 // Positive AXIS_VSCROLL scrolls towards older output.
                 val deltaPx = -amount * scrollFactorPx(cellHeight)
                 when {
-                    flags and SessionNative.MODE_MOUSE_TRACKING != 0 -> {
+                    modes.isMouseTracking -> {
                         wheelRemainder += deltaPx
                         val rows = (wheelRemainder / cellHeight).toInt()
                         wheelRemainder -= rows * cellHeight
                         if (!readOnly && rows != 0) sendWheel(rows, event.x, event.y)
                     }
-                    flags and SessionNative.MODE_ALTERNATE_SCREEN != 0 -> {
-                        if (flags and SessionNative.MODE_MOUSE_ALTERNATE_SCROLL == 0 || readOnly) return true
+                    modes.isAlternateScreen -> {
+                        if (!modes.isMouseAlternateScroll || readOnly) return true
                         wheelRemainder += deltaPx
                         val rows = (wheelRemainder / cellHeight).toInt()
                         wheelRemainder -= rows * cellHeight
@@ -1519,8 +1461,8 @@ public class GhosttyTerminalView @JvmOverloads constructor(
                 return true
             }
             MotionEvent.ACTION_HOVER_MOVE -> {
-                if (flags and SessionNative.MODE_MOUSE_TRACKING != 0 && !readOnly) {
-                    sendMouse(SessionNative.MOUSE_ACTION_MOTION, SessionNative.MOUSE_BUTTON_NONE, event.x, event.y, event.metaState)
+                if (modes.isMouseTracking && !readOnly) {
+                    sendMouse(SessionAbi.MOUSE_ACTION_MOTION, SessionAbi.MOUSE_BUTTON_NONE, event.x, event.y, event.metaState)
                     return true
                 }
             }
@@ -1538,7 +1480,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     @RequiresApi(Build.VERSION_CODES.N)
     override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
         val handle = session?.nativeHandle?.takeIf { it != 0L } ?: return super.onResolvePointerIcon(event, pointerIndex)
-        if (SessionNative.modeFlags(handle) and SessionNative.MODE_MOUSE_TRACKING != 0) {
+        if (SessionNative.modes(handle).isMouseTracking) {
             return super.onResolvePointerIcon(event, pointerIndex)
         }
         return PointerIcon.getSystemIcon(context, PointerIcon.TYPE_TEXT)
@@ -1579,8 +1521,7 @@ public class GhosttyTerminalView @JvmOverloads constructor(
         accessibilityProvider?.onContentChanged()
         imeHostView.onCursorGeometryChanged()
         if (selectionActive) {
-            val range = selectionRangeOrNull()
-            if (range == null) onSelectionChanged(false) else selectionOverlayView.refresh(range)
+            onSelectionChanged(selectionRangeOrNull())
         }
     }
 
@@ -1592,14 +1533,8 @@ public class GhosttyTerminalView @JvmOverloads constructor(
     public companion object {
         public const val DEFAULT_FONT_SIZE_SP: Float = 14f
 
-        private const val IME_REQUEST_TIMEOUT_MS = 1000L
-        private const val RELAYOUT_SETTLE_MS = 48L
         private const val EDGE_SCROLL_INTERVAL_MS = 80L
-        private const val SELECTION_REFRESH_MS = 300L
         private const val WHEEL_SETTLE_MS = 150L
-        private const val RENDERER_FLING_DECAY_PER_SECOND = 2f
-        private const val RENDERER_FLING_STOP_ROWS_PER_SECOND = 1.5f
-        private const val RENDERER_SETTLE_MS = 120L
         private const val KEY_FLING_FRAME_RATE = 60f
         private const val KEY_FLING_DECAY_PER_FRAME = 0.92f
         private const val KEY_FLING_STOP_DP_PER_SECOND = 50f

@@ -1,68 +1,73 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
+#include <variant>
 #include <vector>
 
 namespace ghostty_android {
 
-enum class ChunkKind : uint8_t {
-  Output,
-  // Parsed like Output, with every terminal side effect dropped.
-  Replay,
-  // Carries an exit code instead of bytes, ordered after the output queued before it.
-  Exit,
-};
-
-struct RingFront {
-  ChunkKind kind;
+struct ByteChunk {
+  bool replay;
   const uint8_t* data;
   size_t length;
+};
+
+struct ExitChunk {
   int32_t exitCode;
 };
 
-// FIFO of 16 KiB pages with a free-page pool, used under NativeSession::queueMutex_.
-// The bytes returned by front() stay valid until the matching consume(), even
-// across discardOutput(), so the consumer parses them without holding the lock.
-// Mutators return true when backlogged() changed.
+using RingChunk = std::variant<ByteChunk, ExitChunk>;
+
 class ByteRing {
  public:
   static constexpr size_t kPageBytes = 16 * 1024;
   static constexpr size_t kHighWaterBytes = 4 * 1024 * 1024;
   static constexpr size_t kLowWaterBytes = 1 * 1024 * 1024;
 
-  ByteRing() = default;
-  ByteRing(const ByteRing&) = delete;
-  ByteRing& operator=(const ByteRing&) = delete;
+  template <typename Copy>
+  void push(bool replay, size_t length, Copy copy) {
+    if (length == 0) return;
+    auto* bytes = segments_.empty() ? nullptr : std::get_if<Bytes>(&segments_.back());
+    if (bytes && bytes->replay == replay) {
+      bytes->length += length;
+    } else {
+      segments_.emplace_back(Bytes{replay, length});
+    }
+    pendingBytes_ += length;
+    while (length > 0) {
+      if (pages_.empty() || pages_.back()->used == kPageBytes) pages_.push_back(takePage());
+      Page& page = *pages_.back();
+      const size_t n = std::min(length, kPageBytes - page.used);
+      copy(page.data + page.used, n);
+      page.used += n;
+      length -= n;
+    }
+    if (!exitReleased_ && pendingBytes_ >= kHighWaterBytes) backlogged_ = true;
+  }
 
-  bool push(ChunkKind kind, const uint8_t* data, size_t length);
   void pushExit(int32_t exitCode);
-
   bool empty() const { return segments_.empty(); }
-  // Requires !empty(). The segment is limited to maxLength bytes and one page.
-  RingFront front(size_t maxLength);
-  // Consumes the segment returned by the last front(); length is 0 for Exit.
-  bool consume(size_t length);
-
+  std::optional<RingChunk> front(size_t maxLength);
+  void consume();
   bool backlogged() const { return backlogged_; }
-
-  // Drops all queued bytes except the in-flight front segment; Exit markers are kept.
-  bool discardOutput();
-  // Stops reporting the backlog for the rest of the ring's life.
-  bool releaseForExit();
+  void discardOutput();
+  void releaseForExit();
 
  private:
   struct Page {
     uint8_t data[kPageBytes];
     size_t used = 0;
   };
-  struct Segment {
-    ChunkKind kind;
+  struct Bytes {
+    bool replay;
     size_t length;
-    int32_t exitCode;
   };
+  using Segment = std::variant<Bytes, ExitChunk>;
 
   std::unique_ptr<Page> takePage();
   void recyclePage(std::unique_ptr<Page> page);
@@ -77,4 +82,4 @@ class ByteRing {
   bool exitReleased_ = false;
 };
 
-}  // namespace ghostty_android
+}

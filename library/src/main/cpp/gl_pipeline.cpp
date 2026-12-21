@@ -3,6 +3,7 @@
 #include <android/log.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 
 #include "glyph_atlas.h"
@@ -146,11 +147,14 @@ bool link(GLuint& out, const char* vertexBody, const char* fragment) {
   return true;
 }
 
-void unpackColor(uint32_t rgba, float out[4]) {
-  for (int i = 0; i < 4; ++i) out[i] = static_cast<float>((rgba >> (8 * i)) & 0xFF) / 255.0f;
 }
 
-}  // namespace
+PremulRgba8 PremulRgba8::from(GhosttyColorRgb color, float alpha) {
+  const auto scale = [alpha](uint8_t v) {
+    return static_cast<uint8_t>(std::lround(static_cast<float>(v) * alpha));
+  };
+  return {scale(color.r), scale(color.g), scale(color.b), scale(255)};
+}
 
 bool GlPipeline::init() {
   struct Spec {
@@ -240,10 +244,17 @@ void GlPipeline::drawImages(const std::vector<ImageQuad>& quads, const FrameGeom
   }
 }
 
-void GlPipeline::drawGlyphs(const Program& program, const std::vector<GlyphInstance>& glyphs,
-                            size_t offset, const GlyphAtlas& atlas,
-                            const FrameGeometry& geometry) {
-  if (glyphs.empty() || atlas.texture() == 0) return;
+void GlPipeline::uploadInstances(const void* data, size_t size) {
+  glBindBuffer(GL_ARRAY_BUFFER, buffers_[nextBuffer_]);
+  nextBuffer_ = (nextBuffer_ + 1) % 3;
+  glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(size), data, GL_STREAM_DRAW);
+}
+
+void GlPipeline::drawGlyphBatch(const FrameGeometry& geometry, AtlasFormat format,
+                                const GlyphAtlas& atlas, std::span<const GlyphInstance> glyphs) {
+  if (glyphs.empty()) return;
+  const Program& program = format == AtlasFormat::Color ? color_ : coverage_;
+  uploadInstances(glyphs.data(), glyphs.size_bytes());
   setCommonUniforms(program, geometry);
   const auto size = static_cast<float>(atlas.layerSize());
   glUniform2f(program.atlasSize, size, size);
@@ -251,26 +262,24 @@ void GlPipeline::drawGlyphs(const Program& program, const std::vector<GlyphInsta
   glBindSampler(0, geometry.scale == 1.0f ? nearestSampler_ : linearSampler_);
   glBindVertexArray(glyphVao_);
   constexpr GLsizei stride = sizeof(GlyphInstance);
-  const auto base = static_cast<uintptr_t>(offset);
   glVertexAttribIPointer(0, 4, GL_SHORT, stride,
-                         reinterpret_cast<const void*>(base + offsetof(GlyphInstance, col)));
+                         reinterpret_cast<const void*>(offsetof(GlyphInstance, col)));
   glVertexAttribIPointer(1, 4, GL_UNSIGNED_SHORT, stride,
-                         reinterpret_cast<const void*>(base + offsetof(GlyphInstance, atlasX)));
+                         reinterpret_cast<const void*>(offsetof(GlyphInstance, atlasX)));
   glVertexAttribIPointer(2, 2, GL_UNSIGNED_SHORT, stride,
-                         reinterpret_cast<const void*>(base + offsetof(GlyphInstance, layer)));
+                         reinterpret_cast<const void*>(offsetof(GlyphInstance, layer)));
   glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride,
-                        reinterpret_cast<const void*>(base + offsetof(GlyphInstance, color)));
+                        reinterpret_cast<const void*>(offsetof(GlyphInstance, color)));
   glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(glyphs.size()));
 }
 
-void GlPipeline::draw(const FrameGeometry& geometry, const FrameBatches& batches,
-                      const KittyTextures& images, const GlyphAtlas& coverage,
-                      const GlyphAtlas& color) {
+bool GlPipeline::beginFrame(const FrameGeometry& geometry,
+                            std::span<const CellBgInstance> backgrounds,
+                            const KittyTextures& images) {
   glViewport(0, 0, geometry.surfaceWidth, geometry.surfaceHeight);
   glDisable(GL_SCISSOR_TEST);
-  float clear[4];
-  unpackColor(geometry.clearColor, clear);
-  glClearColor(clear[0], clear[1], clear[2], clear[3]);
+  const PremulRgba8 clear = geometry.clearColor;
+  glClearColor(clear.r / 255.0f, clear.g / 255.0f, clear.b / 255.0f, clear.a / 255.0f);
   glClear(GL_COLOR_BUFFER_BIT);
 
   const float gridWidth = static_cast<float>(geometry.columns * geometry.cellWidth) * geometry.scale;
@@ -281,42 +290,17 @@ void GlPipeline::draw(const FrameGeometry& geometry, const FrameBatches& batches
   const int32_t scissorLeft = std::max(0, geometry.originX);
   const int32_t scissorRight =
       std::min(geometry.surfaceWidth, geometry.originX + static_cast<int32_t>(gridWidth));
-  if (scissorBottom <= scissorTop || scissorRight <= scissorLeft) return;
+  if (scissorBottom <= scissorTop || scissorRight <= scissorLeft) return false;
   glEnable(GL_SCISSOR_TEST);
   glScissor(scissorLeft, geometry.surfaceHeight - scissorBottom, scissorRight - scissorLeft,
             scissorBottom - scissorTop);
   glEnable(GL_BLEND);
   glActiveTexture(GL_TEXTURE0);
 
-  const size_t backgroundBytes = batches.backgrounds.size() * sizeof(CellBgInstance);
-  const size_t coverageBytes = batches.coverageGlyphs.size() * sizeof(GlyphInstance);
-  const size_t colorBytes = batches.colorGlyphs.size() * sizeof(GlyphInstance);
-  const size_t total = backgroundBytes + coverageBytes + colorBytes;
-  if (total > 0) {
-    const uint32_t slot = nextBuffer_;
-    nextBuffer_ = (nextBuffer_ + 1) % 3;
-    glBindBuffer(GL_ARRAY_BUFFER, buffers_[slot]);
-    bufferSizes_[slot] = std::max(bufferSizes_[slot], total);
-    // Orphan the previous contents so the GPU may still read them.
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bufferSizes_[slot]), nullptr,
-                 GL_STREAM_DRAW);
-    if (backgroundBytes > 0) {
-      glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(backgroundBytes),
-                      batches.backgrounds.data());
-    }
-    if (coverageBytes > 0) {
-      glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(backgroundBytes),
-                      static_cast<GLsizeiptr>(coverageBytes), batches.coverageGlyphs.data());
-    }
-    if (colorBytes > 0) {
-      glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(backgroundBytes + coverageBytes),
-                      static_cast<GLsizeiptr>(colorBytes), batches.colorGlyphs.data());
-    }
-  }
-
   drawImages(images.belowBackground(), geometry);
 
-  if (!batches.backgrounds.empty()) {
+  if (!backgrounds.empty()) {
+    uploadInstances(backgrounds.data(), backgrounds.size_bytes());
     setCommonUniforms(background_, geometry);
     glBindVertexArray(backgroundVao_);
     constexpr GLsizei stride = sizeof(CellBgInstance);
@@ -325,12 +309,14 @@ void GlPipeline::draw(const FrameGeometry& geometry, const FrameBatches& batches
     glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride,
                           reinterpret_cast<const void*>(offsetof(CellBgInstance, color)));
     glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4,
-                          static_cast<GLsizei>(batches.backgrounds.size()));
+                          static_cast<GLsizei>(backgrounds.size()));
   }
 
   drawImages(images.belowText(), geometry);
-  drawGlyphs(coverage_, batches.coverageGlyphs, backgroundBytes, coverage, geometry);
-  drawGlyphs(color_, batches.colorGlyphs, backgroundBytes + coverageBytes, color, geometry);
+  return true;
+}
+
+void GlPipeline::endFrame(const FrameGeometry& geometry, const KittyTextures& images) {
   drawImages(images.aboveText(), geometry);
 
   glBindVertexArray(0);
@@ -355,7 +341,6 @@ void GlPipeline::release(bool contextLost) {
   backgroundVao_ = glyphVao_ = imageVao_ = 0;
   for (int i = 0; i < 3; ++i) {
     buffers_[i] = 0;
-    bufferSizes_[i] = 0;
   }
   nearestSampler_ = linearSampler_ = 0;
 }

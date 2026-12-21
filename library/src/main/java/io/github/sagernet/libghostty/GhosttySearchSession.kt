@@ -47,12 +47,11 @@ public class GhosttySearchSession internal constructor(
 
     override fun close() {
         if (session.activeSearch !== this) return
-        session.nativeHandle.takeIf { it != 0L }?.let { SessionNative.setSearchNeedle(it, null) }
+        session.nativeHandle.takeIf { it != 0L }?.let(SessionNative::closeSearch)
         session.activeSearch = null
         _state.value = GhosttySearchState(_state.value.needle, 0, null, true)
     }
 
-    // GhosttyTerminalSession saw SessionNative.UI_EVENT_SEARCH.
     internal fun refresh() {
         val handle = handle.takeIf { it != 0L } ?: return
         _state.value = stateOf(handle, _state.value.needle)

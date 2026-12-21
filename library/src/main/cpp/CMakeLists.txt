@@ -12,7 +12,9 @@ add_library(ghostty_android SHARED
     jni_onload.cpp
     jni_util.cpp
     byte_ring.cpp
+    output_queue.cpp
     session_native.cpp
+    session_frame.cpp
     session_jni.cpp
     android_compat.cpp
     render_thread.cpp
